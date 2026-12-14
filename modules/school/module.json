@@ -1,0 +1,113 @@
+{
+  "manifestVersion": 1,
+  "id": "school",
+  "name": "School",
+  "version": "1.0.0",
+  "description": "Multi-term weekly timetables, gradebook (exams & report cards), linked school documents with parent tasks, and dashboard widgets per child.",
+  "entry": "app-1-0-0.js",
+  "style": "style-1-0-0.css",
+  "icon": "school",
+  "accent": "#00668F",
+  "i18n": {
+    "defaultLocale": "en"
+  },
+  "menu": {
+    "show": true,
+    "label": "School",
+    "labelKey": "menu",
+    "icon": "school",
+    "order": 60
+  },
+  "settings": {
+    "entry": "settings-1-0-0.js",
+    "sections": [
+      "household"
+    ],
+    "labelKey": "settings.title"
+  },
+  "page": {
+    "composition": "full",
+    "width": "wide",
+    "navigation": "standard",
+    "responsive": "standard"
+  },
+  "capabilities": {
+    "permissions": {
+      "module": {
+        "label": "School",
+        "labelKey": "module",
+        "icon": "school"
+      },
+      "widgets": [
+        {
+          "id": "today",
+          "label": "School Today",
+          "labelKey": "widgets.today"
+        },
+        {
+          "id": "timetable",
+          "label": "Timetable",
+          "labelKey": "widgets.timetable"
+        }
+      ]
+    },
+    "widgets": [
+      {
+        "id": "today",
+        "entry": "widgets/today-1-0-0.js",
+        "label": "School Today",
+        "labelKey": "widgets.today",
+        "icon": "school",
+        "defaultSize": "1x2",
+        "defaultVisible": true,
+        "optionsSchema": {
+          "member_id": {
+            "type": "string",
+            "title": "Child (Member ID, empty = all)",
+            "titleKey": "options.member_id",
+            "default": ""
+          },
+          "show_current": {
+            "type": "boolean",
+            "title": "Show current / next period",
+            "titleKey": "options.show_current",
+            "default": true
+          }
+        }
+      },
+      {
+        "id": "timetable",
+        "entry": "widgets/timetable-1-0-0.js",
+        "label": "Timetable",
+        "labelKey": "widgets.timetable",
+        "icon": "calendar-range",
+        "defaultSize": "2x2",
+        "defaultVisible": false,
+        "optionsSchema": {
+          "member_id": {
+            "type": "string",
+            "title": "Child (Member ID, empty = first child)",
+            "titleKey": "options.member_id_single",
+            "default": ""
+          },
+          "view": {
+            "type": "string",
+            "title": "View",
+            "titleKey": "options.view",
+            "enum": [
+              "today",
+              "week"
+            ],
+            "default": "today"
+          },
+          "show_breaks": {
+            "type": "boolean",
+            "title": "Show breaks",
+            "titleKey": "options.show_breaks",
+            "default": true
+          }
+        }
+      }
+    ]
+  }
+}
