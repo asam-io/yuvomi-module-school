@@ -1,6 +1,6 @@
 import { esc } from '/utils/html.js';
-import { iconSvg } from './lib/icons-1-0-0.js';
-import { tr } from './lib/i18n-1-0-0.js';
+import { iconSvg } from './lib/icons-1-0-1.js';
+import { tr } from './lib/i18n-1-0-1.js';
 import {
   MODULE_VERSION,
   SUBJECT_PALETTE,
@@ -19,17 +19,17 @@ import {
   inspectSchoolScheduleFootprint,
   purgeAllSchoolScheduleData,
   isSchoolLessonShiftType
-} from './lib/store-1-0-0.js';
+} from './lib/store-1-0-1.js';
 
 function ensureSettingsStyles() {
   document.querySelectorAll('link[data-school-settings-css]').forEach((el) => {
-    if (el.getAttribute('data-school-settings-css') !== '1-0-0') el.remove();
+    if (el.getAttribute('data-school-settings-css') !== '1-0-1') el.remove();
   });
-  if (document.querySelector('link[data-school-settings-css="1-0-0"]')) return;
+  if (document.querySelector('link[data-school-settings-css="1-0-1"]')) return;
   const link = document.createElement('link');
   link.rel = 'stylesheet';
-  link.href = '/api/v1/modules/assets/school/settings-1-0-0.css';
-  link.setAttribute('data-school-settings-css', '1-0-0');
+  link.href = '/api/v1/modules/assets/school/settings-1-0-1.css';
+  link.setAttribute('data-school-settings-css', '1-0-1');
   document.head.appendChild(link);
 }
 

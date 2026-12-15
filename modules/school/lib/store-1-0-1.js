@@ -1,8 +1,8 @@
 import { api } from '/api.js';
 import { esc } from '/utils/html.js';
-import { tr, getUiLang } from './i18n-1-0-0.js';
+import { tr, getUiLang } from './i18n-1-0-1.js';
 
-export const MODULE_VERSION = '1.0.0';
+export const MODULE_VERSION = '1.0.1';
 export const ANCHOR_MONDAY = '2026-01-05'; // Montag -> position 0=Mo .. 4=Fr
 export const CYCLE_LENGTH = 7;
 
@@ -10,17 +10,11 @@ export const CYCLE_LENGTH = 7;
 export const CFG_OVERRIDE_DATE = '1990-01-01';   // Household config + subject colors
 export const PLAN_OVERRIDE_DATE = '1990-01-02';  // Per-member breaks + empty lesson draft slots
 export const CFG_NOTE_PREFIX = 'SCHOOL_CFG:';
+export const EXC_OVERRIDE_DATE = '1990-01-03';   // Per-member one-time lesson exceptions
 export const PLAN_NOTE_PREFIX = 'SCHOOL_PLAN:';
+export const EXC_NOTE_PREFIX = 'SCHOOL_EXC:';
 export const GRADES_OVERRIDE_END = '1990-12-31';
 export const GRADES_NOTE_PREFIX = 'SCHOOL_GRADES:';
-
-export const WEEKDAYS = [
-  { pos: 0, short: 'Mo', full: 'Montag' },
-  { pos: 1, short: 'Di', full: 'Dienstag' },
-  { pos: 2, short: 'Mi', full: 'Mittwoch' },
-  { pos: 3, short: 'Do', full: 'Donnerstag' },
-  { pos: 4, short: 'Fr', full: 'Freitag' }
-];
 
 export const FIELD_ALIASES = {
   subject: ['fach', 'subject'],
@@ -41,7 +35,6 @@ export const SHORT_PREFIX_COLOR = 'SCH-C';   // Legacy v1.1-v1.2 subject colors
 export const SHORT_PREFIX_CONFIG = 'SCH-CFG'; // Legacy v1.2 config
 export const COLOR_NAME_PREFIX = 'Fach · ';
 export const CONFIG_NAME_PREFIX = 'SCH-CFG:';
-export const PATTERN_PREFIX = 'Stundenplan';
 
 const DEFAULTS_KEY = 'yuvomi.ext.school.defaults.v1';
 const DRAFT_ROWS_KEY = 'yuvomi.ext.school.draftRows.v1';
@@ -249,8 +242,17 @@ export function fitSubjectLabels(root) {
   const tasks = [];
   for (const el of els) {
     const raw = el.getAttribute('data-fit-subject') || '';
-    const box = el.parentElement || el;
-    const width = Math.floor(el.clientWidth || box.clientWidth || 0);
+    const parent = el.parentElement;
+    let width = 0;
+    if (parent && parent.matches('.school-lesson__title-row, .school-mobile-row__title-row, .school-w__name-row, .school-w__mini-cell')) {
+      const pcs = window.getComputedStyle(parent);
+      const padX = (parseFloat(pcs.paddingLeft) || 0) + (parseFloat(pcs.paddingRight) || 0);
+      const iconEl = parent.querySelector('.school-once-icon, .school-w__once-icon');
+      const iconReserve = iconEl ? Math.ceil(iconEl.getBoundingClientRect().width) + 5 : 0;
+      width = Math.floor(parent.clientWidth - padX - iconReserve);
+    } else {
+      width = Math.floor(el.clientWidth || parent?.clientWidth || 0);
+    }
     if (width <= 12) continue;
     const ctx = getMeasureCtx(el);
     if (!ctx) continue;
@@ -647,10 +649,34 @@ function parseGradesByUserMap(sentinelOverrides) {
   return byUser;
 }
 
+function parseExceptionsByUserMap(sentinelOverrides) {
+  const byUser = new Map(); // userId -> { "YYYY-MM-DD": { sl: {}, eids: [], ov: 0|1 } }
+  for (const o of sentinelOverrides) {
+    if (o.date_key !== EXC_OVERRIDE_DATE) continue;
+    if (typeof o.note !== 'string' || !o.note.startsWith(EXC_NOTE_PREFIX)) continue;
+    try {
+      const parsed = JSON.parse(o.note.slice(EXC_NOTE_PREFIX.length));
+      if (parsed && typeof parsed === 'object') {
+        byUser.set(Number(o.user_id), parsed);
+      }
+    } catch {
+      // ignore malformed
+    }
+  }
+  return byUser;
+}
+
 export async function saveHouseholdConfig(base, patch) {
   const current = base?.config || parseHouseholdConfigFromSources([], base?.shiftTypes || []);
+  const activeMemberIds = new Set((base?.members || []).map((m) => Number(m.id)));
+  const ownerStillExists =
+    current.ownerUserId &&
+    (activeMemberIds.size === 0 || activeMemberIds.has(Number(current.ownerUserId)));
+  const resolvedOwnerId = ownerStillExists
+    ? Number(current.ownerUserId)
+    : (Number(base?.user?.id) || null);
   const next = {
-    ownerUserId: current.ownerUserId || Number(base?.user?.id) || null,
+    ownerUserId: resolvedOwnerId,
     extraMemberIds: Array.isArray(patch.extraMemberIds)
       ? Array.from(new Set(patch.extraMemberIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)))
       : current.extraMemberIds,
@@ -696,29 +722,48 @@ export async function saveHouseholdConfig(base, patch) {
   return next;
 }
 
-async function persistMemberPlanRecord(base, memberId, nextRec) {
+async function persistMemberPlanRecord(base, memberId, nextRec, keepPatternId = null) {
   const uid = Number(memberId);
   const clean = {
-    br: nextRec.br && typeof nextRec.br === 'object' ? nextRec.br : {},
-    dr: nextRec.dr && typeof nextRec.dr === 'object' ? nextRec.dr : {},
-    tm: nextRec.tm && typeof nextRec.tm === 'object' ? nextRec.tm : {},
-    pm: nextRec.pm && typeof nextRec.pm === 'object' ? nextRec.pm : {}
+    br: nextRec.br && typeof nextRec.br === 'object' ? { ...nextRec.br } : {},
+    dr: nextRec.dr && typeof nextRec.dr === 'object' ? { ...nextRec.dr } : {},
+    tm: nextRec.tm && typeof nextRec.tm === 'object' ? { ...nextRec.tm } : {},
+    pm: nextRec.pm && typeof nextRec.pm === 'object' ? { ...nextRec.pm } : {}
   };
+
+  // Prune entries belonging to deleted patterns so 1990-01-02 never accumulates dead metadata
+  if (Array.isArray(base?.schoolPatterns)) {
+    const validPids = new Set(
+      base.schoolPatterns
+        .filter((p) => Number(p.user_id) === uid)
+        .map((p) => String(p.id))
+    );
+    if (keepPatternId) validPids.add(String(keepPatternId));
+    for (const bucket of [clean.br, clean.dr, clean.pm]) {
+      for (const pid of Object.keys(bucket)) {
+        if (!validPids.has(String(pid))) {
+          delete bucket[pid];
+        }
+      }
+    }
+  }
+
   const compact = { br: clean.br, dr: clean.dr };
   if (Object.keys(clean.tm).length > 0) compact.tm = clean.tm;
   if (Object.keys(clean.pm).length > 0) compact.pm = clean.pm;
 
   const notePayload = `${PLAN_NOTE_PREFIX}${JSON.stringify(compact)}`;
-  if (notePayload.length <= 4950) {
-    await api.put(`/schedule/overrides/${PLAN_OVERRIDE_DATE}`, {
-      user_id: uid,
-      shift_type_id: null,
-      note: notePayload,
-      field_values: null
-    });
-    if (base?.planExtrasByUser) {
-      base.planExtrasByUser.set(uid, clean);
-    }
+  if (notePayload.length > 4950) {
+    throw new Error(tr('err.config_too_long'));
+  }
+  await api.put(`/schedule/overrides/${PLAN_OVERRIDE_DATE}`, {
+    user_id: uid,
+    shift_type_id: null,
+    note: notePayload,
+    field_values: null
+  });
+  if (base?.planExtrasByUser) {
+    base.planExtrasByUser.set(uid, clean);
   }
 }
 
@@ -751,7 +796,7 @@ async function savePlanExtrasForMember(base, memberId, patternId, breakRows, emp
     delete nextPm[pid];
   }
 
-  await persistMemberPlanRecord(base, uid, { br: nextBr, dr: nextDr, tm: nextTm, pm: nextPm });
+  await persistMemberPlanRecord(base, uid, { br: nextBr, dr: nextDr, tm: nextTm, pm: nextPm }, removeMeta ? null : pid);
 }
 
 export function getChildSubjectTeacher(base, memberId, subjectName, currentModel = null) {
@@ -766,11 +811,14 @@ export function getChildSubjectTeacher(base, memberId, subjectName, currentModel
   const scanModel = (model) => {
     for (const row of model?.rows || []) {
       if (row.kind !== 'lesson') continue;
-      for (let pos = 0; pos <= 4; pos += 1) {
-        const c = row.cells?.[pos];
-        if (!c || normalizeSubjectKey(c.subject) !== key) continue;
-        const t = (c.teacher || '').trim();
-        if (t) counts.set(t, (counts.get(t) || 0) + 1);
+      const maps = model.isAb ? [row.cellsA || row.cells, row.cellsB] : [row.cellsA || row.cells];
+      for (const cm of maps) {
+        for (let pos = 0; pos <= 4; pos += 1) {
+          const c = cm?.[pos];
+          if (!c || normalizeSubjectKey(c.subject) !== key) continue;
+          const t = (c.teacher || '').trim();
+          if (t) counts.set(t, (counts.get(t) || 0) + 1);
+        }
       }
     }
   };
@@ -809,11 +857,14 @@ export function getChildSubjectRoom(currentModel, subjectName) {
   const counts = new Map();
   for (const row of currentModel.rows) {
     if (row.kind !== 'lesson') continue;
-    for (let pos = 0; pos <= 4; pos += 1) {
-      const c = row.cells?.[pos];
-      if (!c || normalizeSubjectKey(c.subject) !== key) continue;
-      const r = (c.room || '').trim();
-      if (r) counts.set(r, (counts.get(r) || 0) + 1);
+    const maps = currentModel.isAb ? [row.cellsA || row.cells, row.cellsB] : [row.cellsA || row.cells];
+    for (const cm of maps) {
+      for (let pos = 0; pos <= 4; pos += 1) {
+        const c = cm?.[pos];
+        if (!c || normalizeSubjectKey(c.subject) !== key) continue;
+        const r = (c.room || '').trim();
+        if (r) counts.set(r, (counts.get(r) || 0) + 1);
+      }
     }
   }
   let best = '';
@@ -887,7 +938,7 @@ export async function savePatternTermMeta(base, memberId, patternId, meta) {
     dr: existing.dr || {},
     tm: existing.tm || {},
     pm: nextPm
-  });
+  }, pid);
 }
 
 export function getPatternTermMeta(base, pattern) {
@@ -925,6 +976,13 @@ export function getPatternDisplayLabel(base, pattern) {
   return match ? match[1].trim() : tr('common.pattern_prefix');
 }
 
+export function patternsOverlap(a, b) {
+  if (!a || !b) return false;
+  if (a.valid_until && b.valid_from && a.valid_until < b.valid_from) return false;
+  if (b.valid_until && a.valid_from && b.valid_until < a.valid_from) return false;
+  return true;
+}
+
 export function getMemberPatterns(base, memberId) {
   if (!base || !memberId) return [];
   const uid = Number(memberId);
@@ -951,6 +1009,7 @@ export function isSchoolSentinelOverride(o) {
   return (
     o.note.startsWith(CFG_NOTE_PREFIX) ||
     o.note.startsWith(PLAN_NOTE_PREFIX) ||
+    o.note.startsWith(EXC_NOTE_PREFIX) ||
     o.note.startsWith(GRADES_NOTE_PREFIX)
   );
 }
@@ -1006,6 +1065,59 @@ export async function purgeAllSchoolScheduleData(base) {
   for (const pat of fp.patterns) {
     await api.delete(`/schedule/patterns/${pat.id}`);
     deletedPatterns += 1;
+  }
+
+  const schoolStIds = new Set(fp.shiftTypes.map((st) => Number(st.id)));
+  const deletedExtraIds = new Set();
+  const deletedRealOverrideKeys = new Set();
+
+  if (base?.exceptionsByUser) {
+    for (const [uid, dateMap] of base.exceptionsByUser.entries()) {
+      for (const [dateIso, rec] of Object.entries(dateMap || {})) {
+        for (const eid of (rec?.eids || [])) {
+          try {
+            await api.delete(`/schedule/extras/${eid}`);
+            deletedExtraIds.add(Number(eid));
+          } catch { /* ignore */ }
+        }
+        if (rec?.ov) {
+          try {
+            await api.delete(`/schedule/overrides/${dateIso}?user_id=${uid}`);
+            deletedRealOverrideKeys.add(`${uid}|${dateIso}`);
+          } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  // Also scan unbounded extras & overrides for any older pruned records still referencing school shift types
+  if (schoolStIds.size > 0) {
+    try {
+      const allExtras = unwrapData(await api.get('/schedule/extras')) || [];
+      for (const ex of allExtras) {
+        if (!deletedExtraIds.has(Number(ex.id)) && schoolStIds.has(Number(ex.shift_type_id))) {
+          try {
+            await api.delete(`/schedule/extras/${ex.id}`);
+            deletedExtraIds.add(Number(ex.id));
+          } catch { /* ignore */ }
+        }
+      }
+    } catch { /* best effort */ }
+
+    try {
+      const allOverrides = unwrapData(await api.get('/schedule/overrides')) || [];
+      for (const ov of allOverrides) {
+        const key = `${ov.user_id}|${ov.date_key}`;
+        if (deletedRealOverrideKeys.has(key) || isSchoolSentinelOverride(ov)) continue;
+        if (ov.shift_type_id && schoolStIds.has(Number(ov.shift_type_id))) {
+          const qs = ov.user_id ? `?user_id=${encodeURIComponent(String(ov.user_id))}` : '';
+          try {
+            await api.delete(`/schedule/overrides/${ov.date_key}${qs}`);
+            deletedRealOverrideKeys.add(key);
+          } catch { /* ignore */ }
+        }
+      }
+    } catch { /* best effort */ }
   }
 
   for (const ov of fp.overrides) {
@@ -1270,6 +1382,7 @@ export async function loadBaseData() {
   const scheduleLevel = perms.modules?.schedule ?? 'write';
   const documentsLevel = perms.modules?.documents ?? 'write';
   const tasksLevel = perms.modules?.tasks ?? 'write';
+  const calendarLevel = perms.modules?.calendar ?? 'write';
 
   let members = [];
   try {
@@ -1315,7 +1428,8 @@ export async function loadBaseData() {
 
   const candidatePatterns = patterns.filter((p) => {
     const name = String(p.name || '').toLowerCase();
-    return name.startsWith('stundenplan') || name.startsWith('timetable') || Number(p.cycle_length) === 7;
+    const len = Number(p.cycle_length);
+    return name.startsWith('stundenplan') || name.startsWith('timetable') || len === 7 || len === 14;
   });
 
   const daysByPattern = new Map();
@@ -1337,6 +1451,7 @@ export async function loadBaseData() {
   const fields = resolveFieldMap(customFields);
   const config = parseHouseholdConfigFromSources(sentinelOverrides, shiftTypes);
   const planExtrasByUser = parsePlanExtrasMap(sentinelOverrides);
+  const exceptionsByUser = parseExceptionsByUserMap(sentinelOverrides);
   const gradesByUser = parseGradesByUserMap(sentinelOverrides);
   const subjectColors = buildSubjectColorDirectory(
     config,
@@ -1355,6 +1470,7 @@ export async function loadBaseData() {
     scheduleLevel,
     documentsLevel,
     tasksLevel,
+    calendarLevel,
     scheduleDenied,
     members,
     shiftTypes,
@@ -1364,6 +1480,7 @@ export async function loadBaseData() {
     config,
     sentinelOverrides,
     planExtrasByUser,
+    exceptionsByUser,
     gradesByUser,
     subjectColors,
     allPatterns: patterns,
@@ -1418,6 +1535,8 @@ export function getPlanExtrasForPattern(base, pattern) {
 
 export function buildTimetableModel(pattern, days, shiftTypeById, fields, extras = { breaks: [], drafts: [] }) {
   const slotMap = new Map();
+  const isAb = Number(pattern?.cycle_length) === 14;
+  const emptyWeek = () => ({ 0: null, 1: null, 2: null, 3: null, 4: null });
 
   for (const row of days) {
     const stId = Number(row.shift_type_id);
@@ -1429,56 +1548,68 @@ export function buildTimetableModel(pattern, days, shiftTypeById, fields, extras
     const key = String(stId);
 
     if (!slotMap.has(key)) {
+      const cellsA = emptyWeek();
+      const cellsB = emptyWeek();
       slotMap.set(key, {
         key,
         shiftTypeId: stId,
         kind,
-        title: st.name || (kind === 'break' ? 'Pause' : 'Stunde'),
+        title: st.name || (kind === 'break' ? tr('common.break_default') : tr('common.lesson_word')),
         startTime: normalizeTime(st.start_time) || '08:00',
         endTime: normalizeTime(st.end_time) || '08:45',
         color: st.color || (kind === 'break' ? '#677079' : '#00668F'),
-        cells: { 0: null, 1: null, 2: null, 3: null, 4: null }
+        cells: cellsA,
+        cellsA,
+        cellsB
       });
     }
 
     const slot = slotMap.get(key);
     const pos = Number(row.position);
-    if (pos >= 0 && pos <= 4 && kind === 'lesson') {
+    if (kind === 'lesson') {
       const fv = extractFieldValues(row);
       const subject = fields.subject ? (fv[String(fields.subject.id)] || '') : '';
       const teacher = fields.teacher ? (fv[String(fields.teacher.id)] || '') : '';
       const room = fields.room ? (fv[String(fields.room.id)] || '') : '';
       if (subject || teacher || room) {
-        slot.cells[pos] = { subject, teacher, room };
+        if (pos >= 0 && pos <= 4) {
+          slot.cellsA[pos] = { subject, teacher, room };
+        } else if (isAb && pos >= 7 && pos <= 11) {
+          slot.cellsB[pos - 7] = { subject, teacher, room };
+        }
       }
     }
   }
 
-  // Merge breaks stored in 1990-01-02 override (clean, zero shift_type pollution)
   for (const br of (extras?.breaks || [])) {
     const dup = Array.from(slotMap.values()).some(
       (s) => s.kind === 'break' && s.startTime === br.startTime && s.endTime === br.endTime && s.title === br.title
     );
     if (!dup) {
-      slotMap.set(br.key, { ...br, cells: { 0: null, 1: null, 2: null, 3: null, 4: null } });
+      const cellsA = emptyWeek();
+      const cellsB = emptyWeek();
+      slotMap.set(br.key, { ...br, cells: cellsA, cellsA, cellsB });
     }
   }
 
-  // Merge empty lesson draft rows
   for (const dr of (extras?.drafts || [])) {
     const exists = Array.from(slotMap.values()).some(
       (s) => s.kind === 'lesson' && s.startTime === dr.startTime && s.endTime === dr.endTime
     );
     if (!exists) {
+      const cellsA = emptyWeek();
+      const cellsB = emptyWeek();
       slotMap.set(dr.key || `draft-lesson-${dr.startTime}-${dr.endTime}`, {
         key: dr.key || `draft-lesson-${dr.startTime}-${dr.endTime}`,
         shiftTypeId: dr.shiftTypeId || null,
         kind: 'lesson',
-        title: dr.title || 'Stunde',
+        title: dr.title || tr('common.lesson_word'),
         startTime: dr.startTime,
         endTime: dr.endTime,
         color: '#00668F',
-        cells: { 0: null, 1: null, 2: null, 3: null, 4: null },
+        cells: cellsA,
+        cellsA,
+        cellsB,
         isDraftRow: true
       });
     }
@@ -1505,75 +1636,9 @@ export function buildTimetableModel(pattern, days, shiftTypeById, fields, extras
 
   return {
     pattern,
+    isAb,
     isShared: Boolean(pattern?.is_active),
     rows
-  };
-}
-
-export function computeDaySummary(model, weekdayPos, nowMinutes = null) {
-  if (!model || weekdayPos < 0 || weekdayPos > 4) {
-    return {
-      isWeekend: weekdayPos > 4,
-      hasSchool: false,
-      lessons: [],
-      first: null,
-      last: null,
-      current: null,
-      next: null
-    };
-  }
-
-  const lessons = [];
-  for (const row of model.rows) {
-    if (row.kind !== 'lesson') continue;
-    const cell = row.cells[weekdayPos];
-    if (!cell || !cell.subject) continue;
-    lessons.push({
-      lessonNumber: row.lessonNumber,
-      startTime: row.startTime,
-      endTime: row.endTime,
-      startMin: timeToMinutes(row.startTime),
-      endMin: timeToMinutes(row.endTime),
-      subject: cell.subject,
-      teacher: cell.teacher,
-      room: cell.room
-    });
-  }
-
-  if (lessons.length === 0) {
-    return {
-      isWeekend: false,
-      hasSchool: false,
-      lessons: [],
-      first: null,
-      last: null,
-      current: null,
-      next: null
-    };
-  }
-
-  let current = null;
-  let next = null;
-  if (nowMinutes !== null) {
-    for (const l of lessons) {
-      if (nowMinutes >= l.startMin && nowMinutes < l.endMin) {
-        current = l;
-        break;
-      }
-      if (nowMinutes < l.startMin && !next) {
-        next = l;
-      }
-    }
-  }
-
-  return {
-    isWeekend: false,
-    hasSchool: true,
-    lessons,
-    first: lessons[0],
-    last: lessons[lessons.length - 1],
-    current,
-    next
   };
 }
 
@@ -1689,8 +1754,12 @@ async function attachSchoolFieldsIfNeeded(base, shiftType) {
  * Persists lessons to PUT /schedule/patterns/<built-in function id>/days and stores breaks + empty lesson rows
  * cleanly in the member's sentinel override (1990-01-02) so Schichtplan stays free of break clutter.
  */
-export async function persistTimetable(base, patternId, rows, memberId = null) {
+export async function persistTimetable(base, patternId, rows, memberId = null, explicitCycleLength = null) {
   const fields = await ensureSchoolCustomFields(base);
+  const patObj = base?.schoolPatterns?.find((p) => Number(p.id) === Number(patternId));
+  const cycleLength = Number(explicitCycleLength || patObj?.cycle_length || 7);
+  const isAb = cycleLength === 14;
+
   const daysPayload = [];
   const breakRows = [];
   const emptyLessonDrafts = [];
@@ -1715,30 +1784,37 @@ export async function persistTimetable(base, patternId, rows, memberId = null) {
     let hasAnyCell = false;
     let st = null;
 
-    for (let pos = 0; pos <= 4; pos += 1) {
-      const cell = row.cells?.[pos];
-      if (!cell) continue;
-      const subject = (cell.subject || '').trim();
-      const teacher = (cell.teacher || '').trim();
-      const room = (cell.room || '').trim();
-      if (!subject && !teacher && !room) continue;
+    const pushCells = async (cellMap, posOffset) => {
+      for (let pos = 0; pos <= 4; pos += 1) {
+        const cell = cellMap?.[pos];
+        if (!cell) continue;
+        const subject = (cell.subject || '').trim();
+        const teacher = (cell.teacher || '').trim();
+        const room = (cell.room || '').trim();
+        if (!subject && !teacher && !room) continue;
 
-      if (!st) {
-        st = await ensureShiftTypeForLesson(base, row, lessonCounter);
-        row.shiftTypeId = Number(st.id);
+        if (!st) {
+          st = await ensureShiftTypeForLesson(base, row, lessonCounter);
+          row.shiftTypeId = Number(st.id);
+        }
+
+        hasAnyCell = true;
+        const fv = {};
+        if (fields.subject && subject) fv[String(fields.subject.id)] = subject;
+        if (fields.teacher && teacher) fv[String(fields.teacher.id)] = teacher;
+        if (fields.room && room) fv[String(fields.room.id)] = room;
+
+        daysPayload.push({
+          position: pos + posOffset,
+          shift_type_id: Number(st.id),
+          field_values: fv
+        });
       }
+    };
 
-      hasAnyCell = true;
-      const fv = {};
-      if (fields.subject && subject) fv[String(fields.subject.id)] = subject;
-      if (fields.teacher && teacher) fv[String(fields.teacher.id)] = teacher;
-      if (fields.room && room) fv[String(fields.room.id)] = room;
-
-      daysPayload.push({
-        position: pos,
-        shift_type_id: Number(st.id),
-        field_values: fv
-      });
+    await pushCells(row.cellsA || row.cells, 0);
+    if (isAb) {
+      await pushCells(row.cellsB, 7);
     }
 
     if (!hasAnyCell) {
@@ -1746,7 +1822,7 @@ export async function persistTimetable(base, patternId, rows, memberId = null) {
         key: `draft-lesson-${row.startTime}-${row.endTime}`,
         shiftTypeId: row.shiftTypeId || null,
         kind: 'lesson',
-        title: `${lessonCounter}. Stunde`,
+        title: tr('tt.period_full', { n: lessonCounter }),
         startTime: row.startTime,
         endTime: row.endTime
       });
@@ -1756,7 +1832,7 @@ export async function persistTimetable(base, patternId, rows, memberId = null) {
   await api.put(`/schedule/patterns/${patternId}/days`, { days: daysPayload });
   saveDraftRows(patternId, emptyLessonDrafts);
 
-  const ownerId = memberId || base?.schoolPatterns?.find((p) => Number(p.id) === Number(patternId))?.user_id;
+  const ownerId = memberId || patObj?.user_id;
   if (ownerId) {
     await savePlanExtrasForMember(base, ownerId, patternId, breakRows, emptyLessonDrafts);
   }
@@ -1771,6 +1847,8 @@ export async function createTimetablePattern(
     subtitle = '',
     schoolYear = '',
     term = null,
+    isAb = false,
+    oddIsA = true,
     isShared = false,
     withTemplate = true,
     templateMode = 'fresh',
@@ -1790,9 +1868,10 @@ export async function createTimetablePattern(
   if (cleanSub) nameParts.push(cleanSub);
   const name = nameParts.join(' · ');
 
-  // If this new plan is set active for the child, deactivate any previous active school pattern of the same child
   if (isShared && base?.schoolPatterns) {
-    const prevActives = base.schoolPatterns.filter((p) => Number(p.user_id) === uid && p.is_active);
+    const prevActives = base.schoolPatterns.filter(
+      (p) => Number(p.user_id) === uid && p.is_active && !p.valid_until
+    );
     for (const prev of prevActives) {
       try {
         await updatePatternMeta(prev.id, { is_active: false });
@@ -1802,11 +1881,14 @@ export async function createTimetablePattern(
     }
   }
 
+  const cycleLength = isAb ? 14 : CYCLE_LENGTH;
+  const anchorDate = isAb ? (oddIsA ? '2025-12-29' : '2026-01-05') : ANCHOR_MONDAY;
+
   const res = await api.post('/schedule/patterns', {
     user_id: uid,
     name: name.slice(0, 200),
-    anchor_date: ANCHOR_MONDAY,
-    cycle_length: CYCLE_LENGTH,
+    anchor_date: anchorDate,
+    cycle_length: cycleLength,
     valid_from: null,
     valid_until: null,
     is_active: Boolean(isShared)
@@ -1815,6 +1897,14 @@ export async function createTimetablePattern(
 
   if (created?.id) {
     let rowsToPersist = null;
+    const emptyWeek = () => ({ 0: null, 1: null, 2: null, 3: null, 4: null });
+    const cloneWeek = (src) => ({
+      0: src?.[0] ? { ...src[0] } : null,
+      1: src?.[1] ? { ...src[1] } : null,
+      2: src?.[2] ? { ...src[2] } : null,
+      3: src?.[3] ? { ...src[3] } : null,
+      4: src?.[4] ? { ...src[4] } : null
+    });
 
     if ((templateMode === 'copy_full' || templateMode === 'copy_grid') && sourcePatternId) {
       const srcPat = (base?.schoolPatterns || []).find((p) => Number(p.id) === Number(sourcePatternId));
@@ -1822,24 +1912,23 @@ export async function createTimetablePattern(
         const srcDays = base.daysByPattern.get(Number(srcPat.id)) || [];
         const srcExtras = getPlanExtrasForPattern(base, srcPat);
         const srcModel = buildTimetableModel(srcPat, srcDays, base.shiftTypeById, base.fields, srcExtras);
-        rowsToPersist = srcModel.rows.map((r, idx) => ({
-          key: `copy-${r.kind}-${idx}-${r.startTime}-${r.endTime}`,
-          shiftTypeId: null,
-          kind: r.kind,
-          title: r.title,
-          startTime: r.startTime,
-          endTime: r.endTime,
-          cells:
-            templateMode === 'copy_full' && r.kind === 'lesson'
-              ? {
-                  0: r.cells[0] ? { ...r.cells[0] } : null,
-                  1: r.cells[1] ? { ...r.cells[1] } : null,
-                  2: r.cells[2] ? { ...r.cells[2] } : null,
-                  3: r.cells[3] ? { ...r.cells[3] } : null,
-                  4: r.cells[4] ? { ...r.cells[4] } : null
-                }
-              : { 0: null, 1: null, 2: null, 3: null, 4: null }
-        }));
+        rowsToPersist = srcModel.rows.map((r, idx) => {
+          const cellsA = templateMode === 'copy_full' && r.kind === 'lesson' ? cloneWeek(r.cellsA || r.cells) : emptyWeek();
+          const cellsB = templateMode === 'copy_full' && r.kind === 'lesson'
+            ? (srcModel.isAb ? cloneWeek(r.cellsB) : cloneWeek(r.cellsA || r.cells))
+            : emptyWeek();
+          return {
+            key: `copy-${r.kind}-${idx}-${r.startTime}-${r.endTime}`,
+            shiftTypeId: null,
+            kind: r.kind,
+            title: r.title,
+            startTime: r.startTime,
+            endTime: r.endTime,
+            cells: cellsA,
+            cellsA,
+            cellsB
+          };
+        });
       }
     } else if (withTemplate) {
       const defs = getDefaults(base);
@@ -1847,7 +1936,7 @@ export async function createTimetablePattern(
     }
 
     if (rowsToPersist && rowsToPersist.length > 0) {
-      await persistTimetable(base, created.id, rowsToPersist, uid);
+      await persistTimetable(base, created.id, rowsToPersist, uid, cycleLength);
     }
 
     if (cleanYear || cleanTerm || cleanSub) {
@@ -1891,17 +1980,21 @@ export function buildTemplateRows(defs) {
   const s6Start = addMinutes(s5End, 5);
   const s6End = addMinutes(s6Start, L);
 
-  const emptyCells = () => ({ 0: null, 1: null, 2: null, 3: null, 4: null });
+  const mk = (key, kind, title, startTime, endTime) => {
+    const cellsA = { 0: null, 1: null, 2: null, 3: null, 4: null };
+    const cellsB = { 0: null, 1: null, 2: null, 3: null, 4: null };
+    return { key, kind, title, startTime, endTime, cells: cellsA, cellsA, cellsB };
+  };
 
   return [
-    { key: 'tpl-1', kind: 'lesson', title: '1. Stunde', startTime: s1Start, endTime: s1End, cells: emptyCells() },
-    { key: 'tpl-2', kind: 'lesson', title: '2. Stunde', startTime: s2Start, endTime: s2End, cells: emptyCells() },
-    { key: 'tpl-p1', kind: 'break', title: breakTitle, startTime: p1Start, endTime: p1End, cells: emptyCells() },
-    { key: 'tpl-3', kind: 'lesson', title: '3. Stunde', startTime: s3Start, endTime: s3End, cells: emptyCells() },
-    { key: 'tpl-4', kind: 'lesson', title: '4. Stunde', startTime: s4Start, endTime: s4End, cells: emptyCells() },
-    { key: 'tpl-p2', kind: 'break', title: breakTitle, startTime: p2Start, endTime: p2End, cells: emptyCells() },
-    { key: 'tpl-5', kind: 'lesson', title: '5. Stunde', startTime: s5Start, endTime: s5End, cells: emptyCells() },
-    { key: 'tpl-6', kind: 'lesson', title: '6. Stunde', startTime: s6Start, endTime: s6End, cells: emptyCells() }
+    mk('tpl-1', 'lesson', '1. Stunde', s1Start, s1End),
+    mk('tpl-2', 'lesson', '2. Stunde', s2Start, s2End),
+    mk('tpl-p1', 'break', breakTitle, p1Start, p1End),
+    mk('tpl-3', 'lesson', '3. Stunde', s3Start, s3End),
+    mk('tpl-4', 'lesson', '4. Stunde', s4Start, s4End),
+    mk('tpl-p2', 'break', breakTitle, p2Start, p2End),
+    mk('tpl-5', 'lesson', '5. Stunde', s5Start, s5End),
+    mk('tpl-6', 'lesson', '6. Stunde', s6Start, s6End)
   ];
 }
 
@@ -1909,15 +2002,49 @@ export async function updatePatternMeta(patternId, patch) {
   return api.put(`/schedule/patterns/${patternId}`, patch);
 }
 
+function shiftIsoDateDays(isoStr, deltaDays) {
+  const m = String(isoStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  const y = dt.getUTCFullYear();
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${d}`;
+}
+
 export async function deletePattern(base, patternId, memberId = null) {
-  saveDraftRows(patternId, []);
-  await api.delete(`/schedule/patterns/${patternId}`);
-  const ownerId = memberId || base?.schoolPatterns?.find((p) => Number(p.id) === Number(patternId))?.user_id;
+  const pid = Number(patternId);
+  const targetPat = base?.schoolPatterns?.find((p) => Number(p.id) === pid) || null;
+  const ownerId = memberId || targetPat?.user_id || null;
+
+  saveDraftRows(pid, []);
+  await api.delete(`/schedule/patterns/${pid}`);
+
+  let reopenedPredecessor = false;
+  if (ownerId && targetPat?.valid_from && Array.isArray(base?.schoolPatterns)) {
+    const expectedPrevEnd = shiftIsoDateDays(targetPat.valid_from, -1);
+    if (expectedPrevEnd) {
+      const predecessor = base.schoolPatterns.find(
+        (p) => Number(p.id) !== pid && Number(p.user_id) === Number(ownerId) && p.valid_until === expectedPrevEnd
+      );
+      if (predecessor) {
+        try {
+          await updatePatternMeta(predecessor.id, { valid_until: targetPat.valid_until || null });
+          reopenedPredecessor = true;
+        } catch {
+          // best effort
+        }
+      }
+    }
+  }
+
   if (ownerId) {
     try {
-      await savePlanExtrasForMember(base, ownerId, patternId, [], [], { removeMeta: true });
+      await savePlanExtrasForMember(base, ownerId, pid, [], [], { removeMeta: true });
     } catch {
       // best effort
     }
   }
+
+  return { reopenedPredecessor };
 }

@@ -2,10 +2,10 @@
   "manifestVersion": 1,
   "id": "school",
   "name": "School",
-  "version": "1.0.0",
-  "description": "Multi-term weekly timetables, gradebook (exams & report cards), linked school documents with parent tasks, and dashboard widgets per child.",
-  "entry": "app-1-0-0.js",
-  "style": "style-1-0-0.css",
+  "version": "1.0.1",
+  "description": "Multi-term weekly & A/B timetables, one-time lesson overrides with reminders, school holiday banners, gradebook (exams & report cards), linked school documents with parent tasks, and dashboard widgets per child.",
+  "entry": "app-1-0-1.js",
+  "style": "style-1-0-1.css",
   "icon": "school",
   "accent": "#00668F",
   "i18n": {
@@ -19,7 +19,7 @@
     "order": 60
   },
   "settings": {
-    "entry": "settings-1-0-0.js",
+    "entry": "settings-1-0-1.js",
     "sections": [
       "household"
     ],
@@ -54,7 +54,7 @@
     "widgets": [
       {
         "id": "today",
-        "entry": "widgets/today-1-0-0.js",
+        "entry": "widgets/today-1-0-1.js",
         "label": "School Today",
         "labelKey": "widgets.today",
         "icon": "school",
@@ -77,7 +77,7 @@
       },
       {
         "id": "timetable",
-        "entry": "widgets/timetable-1-0-0.js",
+        "entry": "widgets/timetable-1-0-1.js",
         "label": "Timetable",
         "labelKey": "widgets.timetable",
         "icon": "calendar-range",

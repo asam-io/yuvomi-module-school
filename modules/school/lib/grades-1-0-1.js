@@ -1,10 +1,14 @@
 import { api } from '/api.js';
-import { tr, getUiLang, formatDecimal } from './i18n-1-0-0.js';
+import { tr, getUiLang, formatDecimal } from './i18n-1-0-1.js';
 import {
   GRADES_NOTE_PREFIX,
   normalizeSubjectKey,
-  saveSubjectColor
-} from './store-1-0-0.js';
+  saveSubjectColor,
+  getMemberPatterns,
+  getPlanExtrasForPattern,
+  buildTimetableModel,
+  persistTimetable
+} from './store-1-0-1.js';
 
 export const GRADE_PRESETS = [
   '1+', '1', '1-',
@@ -158,11 +162,14 @@ export function extractTimetableSubjects(model) {
   const seen = new Map();
   for (const row of model?.rows || []) {
     if (row.kind !== 'lesson') continue;
-    for (let pos = 0; pos <= 4; pos += 1) {
-      const subj = (row.cells?.[pos]?.subject || '').trim();
-      const key = normalizeSubjectKey(subj);
-      if (key && !seen.has(key)) {
-        seen.set(key, subj);
+    const maps = model.isAb ? [row.cellsA || row.cells, row.cellsB] : [row.cellsA || row.cells];
+    for (const cm of maps) {
+      for (let pos = 0; pos <= 4; pos += 1) {
+        const subj = (cm?.[pos]?.subject || '').trim();
+        const key = normalizeSubjectKey(subj);
+        if (key && !seen.has(key)) {
+          seen.set(key, subj);
+        }
       }
     }
   }
@@ -175,10 +182,13 @@ export function countSubjectInTimetable(model, subjectName) {
   let count = 0;
   for (const row of model.rows) {
     if (row.kind !== 'lesson') continue;
-    for (let pos = 0; pos <= 4; pos += 1) {
-      const subj = (row.cells?.[pos]?.subject || '').trim();
-      if (normalizeSubjectKey(subj) === target) {
-        count += 1;
+    const maps = model.isAb ? [row.cellsA || row.cells, row.cellsB] : [row.cellsA || row.cells];
+    for (const cm of maps) {
+      for (let pos = 0; pos <= 4; pos += 1) {
+        const subj = (cm?.[pos]?.subject || '').trim();
+        if (normalizeSubjectKey(subj) === target) {
+          count += 1;
+        }
       }
     }
   }
@@ -192,15 +202,19 @@ export function renameSubjectInTimetableRows(rows, oldName, newName) {
   return rows.map((row) => {
     if (row.kind !== 'lesson') return row;
     let changed = false;
-    const nextCells = { ...row.cells };
+    const nextA = { ...(row.cellsA || row.cells) };
+    const nextB = { ...(row.cellsB || {}) };
     for (let pos = 0; pos <= 4; pos += 1) {
-      const cell = row.cells?.[pos];
-      if (cell && normalizeSubjectKey(cell.subject) === target) {
-        nextCells[pos] = { ...cell, subject: cleanNew };
+      if (nextA[pos] && normalizeSubjectKey(nextA[pos].subject) === target) {
+        nextA[pos] = { ...nextA[pos], subject: cleanNew };
+        changed = true;
+      }
+      if (nextB[pos] && normalizeSubjectKey(nextB[pos].subject) === target) {
+        nextB[pos] = { ...nextB[pos], subject: cleanNew };
         changed = true;
       }
     }
-    return changed ? { ...row, cells: nextCells } : row;
+    return changed ? { ...row, cells: nextA, cellsA: nextA, cellsB: nextB } : row;
   });
 }
 
@@ -553,18 +567,87 @@ export function updateSubjectDetailsInTimetableRows(rows, subjectName, { updateT
   return rows.map((row) => {
     if (row.kind !== 'lesson') return row;
     let changed = false;
-    const nextCells = { ...row.cells };
+    const nextA = { ...(row.cellsA || row.cells) };
+    const nextB = { ...(row.cellsB || {}) };
     for (let pos = 0; pos <= 4; pos += 1) {
-      const cell = row.cells?.[pos];
-      if (cell && normalizeSubjectKey(cell.subject) === target) {
-        nextCells[pos] = {
-          ...cell,
-          teacher: updateTeacher ? teacher : cell.teacher,
-          room: updateRoom ? room : cell.room
+      if (nextA[pos] && normalizeSubjectKey(nextA[pos].subject) === target) {
+        nextA[pos] = {
+          ...nextA[pos],
+          teacher: updateTeacher ? teacher : nextA[pos].teacher,
+          room: updateRoom ? room : nextA[pos].room
+        };
+        changed = true;
+      }
+      if (nextB[pos] && normalizeSubjectKey(nextB[pos].subject) === target) {
+        nextB[pos] = {
+          ...nextB[pos],
+          teacher: updateTeacher ? teacher : nextB[pos].teacher,
+          room: updateRoom ? room : nextB[pos].room
         };
         changed = true;
       }
     }
-    return changed ? { ...row, cells: nextCells } : row;
+    return changed ? { ...row, cells: nextA, cellsA: nextA, cellsB: nextB } : row;
   });
+}
+
+/**
+ * Counts how many times `subjectName` appears across ALL timetable patterns/splits of `memberId`.
+ */
+export function countSubjectAcrossMemberPatterns(base, memberId, subjectName) {
+  const target = normalizeSubjectKey(subjectName);
+  if (!target || !base || !memberId) return { totalCells: 0, patternIds: [] };
+  const patterns = getMemberPatterns(base, memberId);
+  let totalCells = 0;
+  const patternIds = [];
+
+  for (const pat of patterns) {
+    const days = base.daysByPattern.get(Number(pat.id)) || [];
+    const extras = getPlanExtrasForPattern(base, pat);
+    const model = buildTimetableModel(pat, days, base.shiftTypeById, base.fields, extras);
+    const cnt = countSubjectInTimetable(model, subjectName);
+    if (cnt > 0) {
+      totalCells += cnt;
+      patternIds.push(Number(pat.id));
+    }
+  }
+  return { totalCells, patternIds };
+}
+
+/**
+ * Renames a subject and/or updates its teacher across ALL timetable patterns/splits of `memberId`
+ * that contain `oldName`.
+ */
+export async function updateSubjectAcrossMemberPatterns(
+  base,
+  memberId,
+  oldName,
+  { newName = null, updateTeacher = false, teacher = '' } = {}
+) {
+  const uid = Number(memberId);
+  const patterns = getMemberPatterns(base, uid);
+  let updatedPatterns = 0;
+
+  for (const pat of patterns) {
+    const days = base.daysByPattern.get(Number(pat.id)) || [];
+    const extras = getPlanExtrasForPattern(base, pat);
+    const model = buildTimetableModel(pat, days, base.shiftTypeById, base.fields, extras);
+    if (countSubjectInTimetable(model, oldName) === 0) continue;
+
+    let nextRows = model.rows;
+    const lookupAfterRename = newName || oldName;
+    if (newName && newName !== oldName) {
+      nextRows = renameSubjectInTimetableRows(nextRows, oldName, newName);
+    }
+    if (updateTeacher) {
+      nextRows = updateSubjectDetailsInTimetableRows(nextRows, lookupAfterRename, {
+        updateTeacher: true,
+        teacher
+      });
+    }
+    await persistTimetable(base, pat.id, nextRows, uid, pat.cycle_length);
+    updatedPatterns += 1;
+  }
+
+  return updatedPatterns;
 }

@@ -1,9 +1,7 @@
 import { esc } from '/utils/html.js';
-import { iconSvg } from './lib/icons-1-0-0.js';
-import { tr, getUiLang, getWeekdays, getWeekday, formatDateCompact } from './lib/i18n-1-0-0.js';
+import { iconSvg } from './lib/icons-1-0-1.js';
+import { tr, getUiLang, getWeekdays, getWeekday, formatDateCompact } from './lib/i18n-1-0-1.js';
 import {
-  WEEKDAYS,
-  PATTERN_PREFIX,
   getDefaults,
   getPlanExtrasForPattern,
   isValidTime,
@@ -15,8 +13,10 @@ import {
   getChildSubjectRoom,
   saveChildSubjectTeacher,
   renameChildSubjectTeacher,
+  savePatternTermMeta,
   getPatternTermMeta,
   getPatternDisplayLabel,
+  patternsOverlap,
   getMemberPatterns,
   getSubjectColor,
   getVisibleSchoolMembers,
@@ -26,13 +26,12 @@ import {
   loadBaseData,
   canEditMember,
   buildTimetableModel,
-  computeDaySummary,
   collectSuggestions,
   persistTimetable,
   createTimetablePattern,
   updatePatternMeta,
   deletePattern
-} from './lib/store-1-0-0.js';
+} from './lib/store-1-0-1.js';
 import {
   canReadDocuments,
   canWriteDocuments,
@@ -57,7 +56,7 @@ import {
   docTypeKind,
   visibilityLabel,
   filterDocumentsForChild
-} from './lib/docs-1-0-0.js';
+} from './lib/docs-1-0-1.js';
 import {
   GRADE_PRESETS,
   REPORT_GRADES,
@@ -70,13 +69,14 @@ import {
   formatSchoolYear,
   parseSchoolYearStart,
   todayIsoDate,
-  parseGradeNumeric,
   formatAverage,
   gradeTone,
   getAvailableSchoolYears,
   countSubjectInTimetable,
+  countSubjectAcrossMemberPatterns,
   renameSubjectInTimetableRows,
   updateSubjectDetailsInTimetableRows,
+  updateSubjectAcrossMemberPatterns,
   getStoredYearData,
   buildGradesViewModel,
   saveYearGrades,
@@ -85,7 +85,36 @@ import {
   copyCustomSubjectColorIfPresent,
   hideSubjectInGrades,
   unhideSubjectInGrades
-} from './lib/grades-1-0-0.js';
+} from './lib/grades-1-0-1.js';
+import {
+  ANCHOR_ODD_MONDAY,
+  ANCHOR_EVEN_MONDAY,
+  toIsoDate,
+  addDaysIso,
+  getMondayOfWeek,
+  getWeekDatesMonFri,
+  getIsoWeekNumber,
+  formatWeekRangeLabel,
+  isAbPattern,
+  getWeekLetterForPattern,
+  isOddWeekAParity,
+  resolvePatternForDate,
+  clearHolidayCache,
+  loadHolidaysForRange,
+  getHolidaysOnDate,
+  analyzeWeekHolidays,
+  resolveCellForDate,
+  summarizeDateChanges,
+  computeEffectiveDaySummary,
+  saveOneTimeSlotException,
+  computeReminderIso,
+  pickDefaultReminderPreset,
+  formatDefaultCustomReminder,
+  createExceptionReminderTask,
+  deleteTaskBestEffort,
+  migrateSlotExceptionsForTimeChange,
+  persistTimetableWithScope
+} from './lib/week-1-0-1.js';
 
 function getMemberQueryParam() {
   try {
@@ -121,15 +150,9 @@ function defaultMemberId(base, visibleMembers) {
   return Number(visibleMembers[0].id);
 }
 
-function pickPatternForMember(base, memberId, preferredPatternId = null) {
+function pickPatternForMember(base, memberId, preferredPatternId = null, forDateIso = null) {
   if (!memberId) return null;
-  const list = getMemberPatterns(base, memberId);
-  if (list.length === 0) return null;
-  if (preferredPatternId) {
-    const exact = list.find((p) => Number(p.id) === Number(preferredPatternId));
-    if (exact) return exact;
-  }
-  return list.find((p) => p.is_active) || list[0];
+  return resolvePatternForDate(base, memberId, forDateIso || toIsoDate(), preferredPatternId);
 }
 
 function getSubtitle(pattern) {
@@ -148,6 +171,7 @@ export async function render(container, context) {
     visibleMembers: [],
     selectedMemberId: null,
     selectedPatternId: null,
+    patternPinnedByUser: false,
     activeTab: getInitialTabParam(),
     gradeSchoolYear: getCurrentSchoolYear(),
     gradeTerm: getDefaultTerm(),
@@ -156,6 +180,11 @@ export async function render(container, context) {
     model: null,
     suggestions: { subjects: [], teachers: [], rooms: [] },
     editMode: false,
+    editScope: 'all',
+    toolbarMenuOpen: false,
+    displayedWeekMonday: getMondayOfWeek(toIsoDate()),
+    weekHolidays: [],
+    todayTomorrowHolidays: [],
     docsActive: [],
     docsArchived: [],
     docsArchivedLoaded: false,
@@ -262,13 +291,76 @@ export async function render(container, context) {
     }, link ? 6000 : 3500);
   }
 
+  function getDisplayedWeekLetter() {
+    if (!state.model?.pattern) return null;
+    return getWeekLetterForPattern(state.model.pattern, state.displayedWeekMonday);
+  }
+
+  function getRowCellsForDisplayedWeek(row) {
+    if (state.model?.isAb && getDisplayedWeekLetter() === 'B') {
+      return row.cellsB || { 0: null, 1: null, 2: null, 3: null, 4: null };
+    }
+    return row.cellsA || row.cells || { 0: null, 1: null, 2: null, 3: null, 4: null };
+  }
+
+  function updateRowCellForDisplayedWeek(rows, rowKey, dayPos, nextCellValue) {
+    const isWeekB = Boolean(state.model?.isAb && getDisplayedWeekLetter() === 'B');
+    return rows.map((r) => {
+      if (r.key !== rowKey) return r;
+      if (isWeekB) {
+        const nextB = { ...(r.cellsB || { 0: null, 1: null, 2: null, 3: null, 4: null }), [dayPos]: nextCellValue };
+        return { ...r, cellsB: nextB };
+      }
+      const nextA = { ...(r.cellsA || r.cells || { 0: null, 1: null, 2: null, 3: null, 4: null }), [dayPos]: nextCellValue };
+      return { ...r, cells: nextA, cellsA: nextA };
+    });
+  }
+
+  async function saveRowsRespectingScope(nextRows) {
+    const res = await persistTimetableWithScope(
+      state.base,
+      state.selectedMemberId,
+      state.model.pattern,
+      nextRows,
+      { scope: state.editScope, weekMondayIso: state.displayedWeekMonday }
+    );
+    if (res.didSplit && res.patternId) {
+      state.selectedPatternId = res.patternId;
+    }
+    return res;
+  }
+
+  async function refreshHolidaysForDisplayedWeek({ silent = true } = {}) {
+    if (!state.base) return;
+    const fridayIso = addDaysIso(state.displayedWeekMonday, 4);
+    const todayIso = toIsoDate();
+    const todayDow = getTodayWeekdayPos();
+    const lookAheadEnd = todayDow > 4
+      ? addDaysIso(getMondayOfWeek(todayIso), 7)
+      : addDaysIso(todayIso, 1);
+    const [wkHols, ttHols] = await Promise.all([
+      loadHolidaysForRange(state.base, state.displayedWeekMonday, fridayIso),
+      loadHolidaysForRange(state.base, todayIso, lookAheadEnd)
+    ]);
+    if (signal?.aborted) return;
+    state.weekHolidays = wkHols;
+    state.todayTomorrowHolidays = ttHols;
+    if (!silent) renderView();
+  }
+
   function rebuildSelectedModel() {
     if (!state.base || !state.selectedMemberId) {
       state.model = null;
       state.selectedPatternId = null;
       return;
     }
-    const pattern = pickPatternForMember(state.base, state.selectedMemberId, state.selectedPatternId);
+    const pattern = resolvePatternForDate(
+      state.base,
+      state.selectedMemberId,
+      state.displayedWeekMonday,
+      state.selectedPatternId,
+      { forcePreferred: state.patternPinnedByUser }
+    );
     if (!pattern) {
       state.model = null;
       state.selectedPatternId = null;
@@ -289,6 +381,7 @@ export async function render(container, context) {
   }
 
   async function reload(keepMemberId = true, { silent = false } = {}) {
+    clearHolidayCache();
     if (!silent) {
       state.loading = true;
       state.error = null;
@@ -301,7 +394,10 @@ export async function render(container, context) {
 
       state.base = base;
       state.visibleMembers = getVisibleSchoolMembers(base);
-      await refreshSchoolDocs({ includeArchived: state.docShowArchived, silent: true });
+      await Promise.all([
+        refreshSchoolDocs({ includeArchived: state.docShowArchived, silent: true }),
+        refreshHolidaysForDisplayedWeek({ silent: true })
+      ]);
       state.error = null;
       state.suggestions = collectSuggestions(
         base.schoolPatterns,
@@ -511,10 +607,26 @@ export async function render(container, context) {
 
           <label class="school-switch-row">
             <span class="school-switch-row__text">
-              <strong>${esc(tr('dlg.create_plan.share_title'))}</strong>
-              <span class="school-hint">${esc(hasOwnPlan ? tr('dlg.create_plan.share_replace_hint') : tr('dlg.create_plan.share_hint'))}</span>
+              <strong>${esc(tr('dlg.ab.toggle_title'))}</strong>
+              <span class="school-hint">${esc(tr('dlg.ab.toggle_hint'))}</span>
             </span>
-            <input type="checkbox" name="isShared" class="school-toggle">
+            <input type="checkbox" name="isAb" class="school-toggle" data-create-ab-toggle>
+          </label>
+
+          <div class="form-group" data-create-ab-parity-wrap hidden>
+            <label class="form-label" for="school-plan-ab-parity">${esc(tr('dlg.ab.parity_label'))}</label>
+            <select id="school-plan-ab-parity" name="abParity" class="form-input">
+              <option value="odd" selected>${esc(tr('dlg.ab.parity_odd_a'))}</option>
+              <option value="even">${esc(tr('dlg.ab.parity_even_a'))}</option>
+            </select>
+          </div>
+
+          <label class="school-switch-row">
+            <span class="school-switch-row__text">
+              <strong>${esc(tr('dlg.create_plan.draft_title'))}</strong>
+              <span class="school-hint">${esc(tr('dlg.create_plan.draft_hint'))}</span>
+            </span>
+            <input type="checkbox" name="saveAsDraft" class="school-toggle">
           </label>
           <p class="school-form-error" data-form-error hidden></p>
         </form>
@@ -542,6 +654,12 @@ export async function render(container, context) {
           if (defaultGridWrap) defaultGridWrap.hidden = mode !== 'fresh';
         };
 
+        const abToggle = dialog.querySelector('[data-create-ab-toggle]');
+        const abParityWrap = dialog.querySelector('[data-create-ab-parity-wrap]');
+        abToggle?.addEventListener('change', () => {
+          if (abParityWrap) abParityWrap.hidden = !abToggle.checked;
+        }, { signal });
+
         dialog.querySelectorAll('input[name="templateMode"]').forEach((r) => {
           r.addEventListener('change', syncModeUI, { signal });
         });
@@ -567,10 +685,12 @@ export async function render(container, context) {
               schoolYear,
               term: Number(fd.get('term')) === 2 ? 2 : 1,
               subtitle: String(fd.get('subtitle') || ''),
+              isAb: fd.get('isAb') === 'on',
+              oddIsA: String(fd.get('abParity') || 'odd') !== 'even',
               templateMode: mode,
               sourcePatternId: mode === 'fresh' ? null : sourceId,
               withTemplate: fd.get('withTemplate') === 'on',
-              isShared: fd.get('isShared') === 'on'
+              isShared: fd.get('saveAsDraft') !== 'on'
             });
             close();
             if (created?.id) {
@@ -679,10 +799,12 @@ export async function render(container, context) {
             delBtn.disabled = true;
             try {
               const nextRows = state.model.rows.filter((r) => r.key !== existingRow.key);
-              await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+              const res = await saveRowsRespectingScope(nextRows);
               close();
               await reload(true, { silent: true });
-              showNotice(isBreak ? tr('dlg.row.ok_deleted_break') : tr('dlg.row.ok_deleted_lesson'));
+              showNotice(res.didSplit
+                ? tr('edit.scope_split_ok', { date: formatDateDE(state.displayedWeekMonday) })
+                : (isBreak ? tr('dlg.row.ok_deleted_break') : tr('dlg.row.ok_deleted_lesson')));
             } catch (err) {
               errEl.textContent = err?.message || tr('dlg.row.err_delete');
               errEl.hidden = false;
@@ -726,6 +848,8 @@ export async function render(container, context) {
                   : r
               );
             } else {
+              const emptyA = { 0: null, 1: null, 2: null, 3: null, 4: null };
+              const emptyB = { 0: null, 1: null, 2: null, 3: null, 4: null };
               const newRow = {
                 key: `new-${kind}-${Date.now()}`,
                 shiftTypeId: null,
@@ -733,15 +857,31 @@ export async function render(container, context) {
                 title: isBreak ? breakTitleVal : tr('common.lesson_word'),
                 startTime: startVal,
                 endTime: endVal,
-                cells: { 0: null, 1: null, 2: null, 3: null, 4: null }
+                cells: emptyA,
+                cellsA: emptyA,
+                cellsB: emptyB
               };
               nextRows = [...state.model.rows, newRow];
             }
 
-            await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+            const res = await saveRowsRespectingScope(nextRows);
+            if (isEdit && !isBreak && (existingRow.startTime !== startVal || existingRow.endTime !== endVal)) {
+              try {
+                await migrateSlotExceptionsForTimeChange(
+                  state.base,
+                  state.selectedMemberId,
+                  existingRow.startTime,
+                  existingRow.endTime,
+                  startVal,
+                  endVal
+                );
+              } catch { /* best effort */ }
+            }
             close();
             await reload(true, { silent: true });
-            showNotice(isEdit ? tr('dlg.row.ok_saved') : (isBreak ? tr('dlg.row.ok_added_break') : tr('dlg.row.ok_added_lesson')));
+            showNotice(res.didSplit
+              ? tr('edit.scope_split_ok', { date: formatDateDE(state.displayedWeekMonday) })
+              : (isEdit ? tr('dlg.row.ok_saved') : (isBreak ? tr('dlg.row.ok_added_break') : tr('dlg.row.ok_added_lesson'))));
           } catch (err) {
             errEl.textContent = err?.message || tr('common.save_failed');
             errEl.hidden = false;
@@ -756,21 +896,410 @@ export async function render(container, context) {
     const map = new Map();
     for (const r of state.model?.rows || []) {
       if (r.kind !== 'lesson') continue;
-      for (let pos = 0; pos <= 4; pos += 1) {
-        const c = r.cells?.[pos];
-        const subj = (c?.subject || '').trim();
-        const key = normalizeSubjectKey(subj);
-        if (!key || map.has(key)) continue;
-        map.set(key, {
-          key,
-          name: subj,
-          color: getSubjectColor(state.base, subj),
-          teacher: getChildSubjectTeacher(state.base, state.selectedMemberId, subj, state.model),
-          room: getChildSubjectRoom(state.model, subj)
-        });
+      const cellMaps = state.model?.isAb ? [r.cellsA || r.cells, r.cellsB] : [r.cellsA || r.cells];
+      for (const cm of cellMaps) {
+        for (let pos = 0; pos <= 4; pos += 1) {
+          const c = cm?.[pos];
+          const subj = (c?.subject || '').trim();
+          const key = normalizeSubjectKey(subj);
+          if (!key || map.has(key)) continue;
+          map.set(key, {
+            key,
+            name: subj,
+            color: getSubjectColor(state.base, subj),
+            teacher: getChildSubjectTeacher(state.base, state.selectedMemberId, subj, state.model),
+            room: getChildSubjectRoom(state.model, subj)
+          });
+        }
       }
     }
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, getUiLang()));
+  }
+
+  function renderAllMemberAssigneeChips(selectedIds) {
+    const members = state.base?.members || [];
+    const selectedSet = new Set((selectedIds || []).map(Number));
+    return `
+      <div class="school-assignee-chips" role="group" aria-label="${esc(tr('exc.rem_assignees'))}">
+        ${members.map((m) => {
+          const checked = selectedSet.has(Number(m.id));
+          return `
+            <label class="school-assignee-chip ${checked ? 'is-checked' : ''}">
+              <input type="checkbox" name="exc_rem_assignees" value="${m.id}" ${checked ? 'checked' : ''}>
+              <span class="school-avatar-dot" style="background:${esc(m.avatar_color || '#00668F')}">${esc(memberInitials(m.display_name))}</span>
+              <span>${esc(m.display_name)}</span>
+            </label>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  function openOneTimeChangeDialog(row, dayPos, dateIso) {
+    if (!canWriteSelected() || !state.model) return;
+    const dayInfo = getWeekday(dayPos);
+    const regCells = getRowCellsForDisplayedWeek(row);
+    const regularCell = regCells[dayPos] || null;
+    const resolved = resolveCellForDate(state.base, state.selectedMemberId, dateIso, row, regularCell);
+    const hasExistingExc = Boolean(resolved.exception);
+
+    const isCancelledInit = resolved.isCancelled;
+    const initSubj = resolved.isCancelled
+      ? (regularCell?.subject || '')
+      : (resolved.effective?.subject || regularCell?.subject || '');
+    const initTeacher = resolved.isCancelled
+      ? (regularCell?.teacher || '')
+      : (resolved.effective?.teacher ?? regularCell?.teacher ?? '');
+    const initRoom = resolved.isCancelled
+      ? (regularCell?.room || '')
+      : (resolved.effective?.room ?? regularCell?.room ?? '');
+    const initNote = resolved.exception?.n || '';
+
+    const termSubjects = collectCurrentTermSubjects();
+    const dlSubjects = state.suggestions.subjects.map((s) => `<option value="${esc(s)}"></option>`).join('');
+    const dlTeachers = state.suggestions.teachers.map((s) => `<option value="${esc(s)}"></option>`).join('');
+    const dlRooms = state.suggestions.rooms.map((s) => `<option value="${esc(s)}"></option>`).join('');
+
+    const canTask = canWriteTasks(state.base);
+    const defaultParents = getParentMembers(state.base);
+    const defaultParentIds = defaultParents.map((p) => Number(p.id));
+    const member = state.visibleMembers.find((m) => Number(m.id) === Number(state.selectedMemberId));
+    const childName = member?.display_name || tr('common.child');
+
+    const dayHols = getHolidaysOnDate(state.weekHolidays, dateIso);
+    const dayHolNames = Array.from(new Set(dayHols.map((h) => h.name).filter(Boolean))).join(' / ');
+    const dayHolWarnText = dayHols.length > 0
+      ? tr(
+          dayHols.some((h) => h.type === 'school') ? 'exc.holiday_warn_school' : 'exc.holiday_warn_public',
+          { names: dayHolNames || tr('hol.tag_school') }
+        )
+      : '';
+    const existingTaskId = resolved.exception?.tid || null;
+    const defaultRemPreset = pickDefaultReminderPreset(dateIso, row.startTime);
+    const defaultCustomRem = formatDefaultCustomReminder(dateIso);
+    const baseTitle = tr('dlg.cell.title', {
+      day: dayInfo.full,
+      n: row.lessonNumber,
+      start: row.startTime,
+      end: row.endTime
+    });
+
+    openDialog({
+      title: tr('exc.title_prefix', { base: baseTitle }),
+      bodyHtml: `
+        <form id="school-exc-form" class="school-form" novalidate>
+          <p class="school-hint">${esc(tr('exc.subtitle_date', { date: formatDateDE(dateIso) }))}</p>
+
+          ${dayHolWarnText ? `
+            <div class="school-dialog-warn" role="status">
+              ${iconSvg('sun', 16)}
+              <span>${esc(dayHolWarnText)}</span>
+            </div>
+          ` : ''}
+
+          ${regularCell ? `
+            <label class="school-switch-row school-switch-row--cancel">
+              <span class="school-switch-row__text">
+                <strong>${esc(tr('exc.cancelled_label'))}</strong>
+                <span class="school-hint">${esc(tr('exc.cancelled_hint'))}</span>
+              </span>
+              <input type="checkbox" name="cancelled" class="school-toggle" data-exc-cancelled ${isCancelledInit ? 'checked' : ''}>
+            </label>
+          ` : ''}
+
+          <div class="school-exc-fields ${isCancelledInit ? 'is-dimmed' : ''}" data-exc-lesson-fields>
+            ${termSubjects.length > 0 ? `
+              <div class="form-group">
+                <span class="form-label">${esc(tr('dlg.cell.existing_subjects'))}</span>
+                <div class="school-quick-subjects" role="group" aria-label="${esc(tr('dlg.cell.existing_subjects'))}">
+                  ${termSubjects.map((s) => {
+                    const selected = normalizeSubjectKey(initSubj) === s.key;
+                    return `
+                      <button
+                        type="button"
+                        class="school-quick-subj ${selected ? 'is-selected' : ''}"
+                        style="--subj-color:${esc(s.color)}"
+                        data-exc-quick-subject="${esc(s.name)}"
+                        ${isCancelledInit ? 'disabled' : ''}
+                      >
+                        <span class="school-quick-subj__dot"></span>
+                        <span class="school-quick-subj__name">${esc(s.name)}</span>
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="form-group">
+              <label class="form-label" for="school-exc-subject">${esc(tr('dlg.cell.subject'))} <span class="school-req" aria-hidden="true">*</span></label>
+              <input id="school-exc-subject" name="subject" type="text" class="form-input" maxlength="120" list="school-exc-dl-subjects" value="${esc(initSubj)}" placeholder="${esc(tr('dlg.cell.subject_ph'))}" ${isCancelledInit ? 'disabled' : ''}>
+              <datalist id="school-exc-dl-subjects">${dlSubjects}</datalist>
+            </div>
+
+            <div class="school-form-pair">
+              <div class="form-group">
+                <label class="form-label" for="school-exc-teacher">${esc(tr('dlg.cell.teacher'))}</label>
+                <input id="school-exc-teacher" name="teacher" type="text" class="form-input" maxlength="120" list="school-exc-dl-teachers" value="${esc(initTeacher)}" placeholder="${esc(tr('dlg.cell.teacher_ph'))}" ${isCancelledInit ? 'disabled' : ''}>
+                <datalist id="school-exc-dl-teachers">${dlTeachers}</datalist>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="school-exc-room">${esc(tr('dlg.cell.room'))}</label>
+                <input id="school-exc-room" name="room" type="text" class="form-input" maxlength="80" list="school-exc-dl-rooms" value="${esc(initRoom)}" placeholder="${esc(tr('dlg.cell.room_ph'))}" ${isCancelledInit ? 'disabled' : ''}>
+                <datalist id="school-exc-dl-rooms">${dlRooms}</datalist>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="school-exc-note">${esc(tr('exc.note_label'))}</label>
+            <input id="school-exc-note" name="note" type="text" class="form-input" maxlength="160" value="${esc(initNote)}" placeholder="${esc(tr('exc.note_ph'))}">
+          </div>
+
+          ${canTask ? `
+            <div class="school-task-box">
+              ${existingTaskId ? `
+                <div class="school-exc-existing-rem">
+                  ${iconSvg('bell', 14)}
+                  <span>${esc(tr('exc.rem_existing'))}</span>
+                  <a href="/tasks?open=${existingTaskId}" class="school-notice__link" data-exc-open-task>${esc(tr('dlg.upload.open_task'))} ${iconSvg('chevronRight', 13)}</a>
+                </div>
+              ` : ''}
+              <label class="school-switch-row school-task-box__toggle">
+                <span class="school-switch-row__text">
+                  <strong>${esc(tr('exc.reminder_toggle'))}</strong>
+                  <span class="school-hint">${esc(existingTaskId ? tr('exc.rem_replace_hint') : tr('exc.reminder_hint'))}</span>
+                </span>
+                <input type="checkbox" name="create_reminder" class="school-toggle" data-exc-rem-toggle>
+              </label>
+
+              <div class="school-task-box__fields" data-exc-rem-fields hidden>
+                <div class="form-group">
+                  <label class="form-label" for="school-exc-rem-preset">${esc(tr('exc.reminder_when'))}</label>
+                  <select id="school-exc-rem-preset" name="rem_preset" class="form-input">
+                    <option value="eve_18" ${defaultRemPreset === 'eve_18' ? 'selected' : ''}>${esc(tr('exc.rem_eve_18'))}</option>
+                    <option value="morning_7" ${defaultRemPreset === 'morning_7' ? 'selected' : ''}>${esc(tr('exc.rem_morning_7'))}</option>
+                    <option value="1h_before" ${defaultRemPreset === '1h_before' ? 'selected' : ''}>${esc(tr('exc.rem_1h_before'))}</option>
+                    <option value="custom" ${defaultRemPreset === 'custom' ? 'selected' : ''}>${esc(tr('exc.rem_custom'))}</option>
+                  </select>
+                </div>
+
+                <div class="school-form-pair" data-exc-rem-custom ${defaultRemPreset === 'custom' ? '' : 'hidden'}>
+                  <div class="form-group">
+                    <label class="form-label" for="school-exc-rem-date">${esc(tr('exc.rem_date'))}</label>
+                    <input id="school-exc-rem-date" name="rem_date" type="date" class="form-input" value="${esc(defaultCustomRem.date)}">
+                  </div>
+                  <div class="form-group">
+                    <label class="form-label" for="school-exc-rem-time">${esc(tr('exc.rem_time'))}</label>
+                    <input id="school-exc-rem-time" name="rem_time" type="time" class="form-input" value="${esc(defaultCustomRem.time)}">
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <span class="form-label">${esc(tr('exc.rem_assignees'))}</span>
+                  ${renderAllMemberAssigneeChips(defaultParentIds)}
+                </div>
+              </div>
+            </div>
+          ` : ''}
+
+          <p class="school-form-error" data-form-error hidden></p>
+        </form>
+      `,
+      footerHtml: `
+        ${hasExistingExc ? `<button type="button" class="btn btn--danger-outline school-dialog__delete" data-exc-reset>${esc(tr('exc.reset_btn'))}</button>` : ''}
+        <div class="school-dialog__footer-end">
+          <button type="button" class="btn btn--secondary" data-dialog-close>${esc(tr('common.cancel'))}</button>
+          <button type="submit" form="school-exc-form" class="btn btn--primary">${esc(tr('common.save'))}</button>
+        </div>
+      `,
+      onMount(dialog, close) {
+        const form = dialog.querySelector('#school-exc-form');
+        const cancelChk = dialog.querySelector('[data-exc-cancelled]');
+        const fieldsWrap = dialog.querySelector('[data-exc-lesson-fields]');
+        const subjInp = dialog.querySelector('#school-exc-subject');
+        const teacherInp = dialog.querySelector('#school-exc-teacher');
+        const roomInp = dialog.querySelector('#school-exc-room');
+        const noteInp = dialog.querySelector('#school-exc-note');
+        const remToggle = dialog.querySelector('[data-exc-rem-toggle]');
+        const remFields = dialog.querySelector('[data-exc-rem-fields]');
+        const remPreset = dialog.querySelector('#school-exc-rem-preset');
+        const remCustom = dialog.querySelector('[data-exc-rem-custom]');
+        const errEl = dialog.querySelector('[data-form-error]');
+
+        const syncCancelUI = () => {
+          const cancelled = Boolean(cancelChk?.checked);
+          fieldsWrap?.classList.toggle('is-dimmed', cancelled);
+          [subjInp, teacherInp, roomInp].forEach((el) => {
+            if (el) el.disabled = cancelled;
+          });
+          dialog.querySelectorAll('[data-exc-quick-subject]').forEach((b) => {
+            b.disabled = cancelled;
+          });
+        };
+
+        cancelChk?.addEventListener('change', syncCancelUI, { signal });
+
+        dialog.querySelectorAll('[data-exc-quick-subject]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const chosen = btn.dataset.excQuickSubject;
+            subjInp.value = chosen;
+            const defTeacher = getChildSubjectTeacher(state.base, state.selectedMemberId, chosen, state.model);
+            const defRoom = getChildSubjectRoom(state.model, chosen);
+            if (defTeacher) teacherInp.value = defTeacher;
+            if (defRoom) roomInp.value = defRoom;
+            dialog.querySelectorAll('[data-exc-quick-subject]').forEach((b) => {
+              b.classList.toggle('is-selected', b.dataset.excQuickSubject === chosen);
+            });
+          }, { signal });
+        });
+
+        remToggle?.addEventListener('change', () => {
+          if (remFields) remFields.hidden = !remToggle.checked;
+        }, { signal });
+
+        remPreset?.addEventListener('change', () => {
+          if (remCustom) remCustom.hidden = remPreset.value !== 'custom';
+        }, { signal });
+
+        dialog.querySelectorAll('input[name="exc_rem_assignees"]').forEach((chk) => {
+          chk.addEventListener('change', () => {
+            chk.closest('.school-assignee-chip')?.classList.toggle('is-checked', chk.checked);
+          }, { signal });
+        });
+
+        dialog.querySelector('[data-exc-open-task]')?.addEventListener('click', () => {
+          close();
+        }, { signal });
+
+        const resetBtn = dialog.querySelector('[data-exc-reset]');
+        resetBtn?.addEventListener('click', async () => {
+          resetBtn.disabled = true;
+          try {
+            await saveOneTimeSlotException(state.base, state.selectedMemberId, dateIso, state.model, row, null);
+            close();
+            await reload(true, { silent: true });
+            showNotice(tr('exc.ok_reset', { date: formatDateDE(dateIso) }));
+          } catch (err) {
+            errEl.textContent = err?.message || tr('exc.err_save');
+            errEl.hidden = false;
+            resetBtn.disabled = false;
+          }
+        }, { signal });
+
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errEl.hidden = true;
+          const submitBtn = dialog.querySelector('button[type="submit"]');
+          const isCancelled = Boolean(cancelChk?.checked);
+          const subject = (subjInp?.value || '').trim();
+          const teacher = (teacherInp?.value || '').trim();
+          const room = (roomInp?.value || '').trim();
+          const note = (noteInp?.value || '').trim();
+
+          if (!isCancelled && !subject) {
+            errEl.textContent = tr('dlg.cell.err_subject');
+            errEl.hidden = false;
+            subjInp?.focus();
+            return;
+          }
+
+          const wantsReminder = Boolean(remToggle?.checked);
+          let remindAtIso = null;
+          let selectedAssignees = [];
+          if (wantsReminder) {
+            const preset = remPreset?.value || 'eve_18';
+            const customDate = dialog.querySelector('#school-exc-rem-date')?.value || '';
+            const customTime = dialog.querySelector('#school-exc-rem-time')?.value || '';
+            remindAtIso = computeReminderIso(dateIso, row.startTime, preset, customDate, customTime);
+            if (!remindAtIso) {
+              errEl.textContent = tr('exc.err_rem_time');
+              errEl.hidden = false;
+              return;
+            }
+            selectedAssignees = Array.from(dialog.querySelectorAll('input[name="exc_rem_assignees"]:checked'))
+              .map((el) => Number(el.value))
+              .filter((n) => Number.isInteger(n) && n > 0);
+            if (selectedAssignees.length === 0) {
+              errEl.textContent = tr('exc.err_rem_assignees');
+              errEl.hidden = false;
+              return;
+            }
+          }
+
+          const matchesRegular = Boolean(
+            regularCell &&
+            !isCancelled &&
+            subject === (regularCell.subject || '') &&
+            teacher === (regularCell.teacher || '') &&
+            room === (regularCell.room || '') &&
+            !note
+          );
+
+          submitBtn.disabled = true;
+          try {
+            if (matchesRegular && !wantsReminder) {
+              await saveOneTimeSlotException(state.base, state.selectedMemberId, dateIso, state.model, row, null);
+              close();
+              await reload(true, { silent: true });
+              showNotice(tr('exc.ok_reset', { date: formatDateDE(dateIso) }));
+              return;
+            }
+
+            const patchObj = isCancelled
+              ? { c: 1 }
+              : { s: subject, te: teacher, r: room };
+            if (note) patchObj.n = note;
+            if (!regularCell && !isCancelled) patchObj.a = 1;
+            if (resolved.exception?.tid) patchObj.tid = resolved.exception.tid;
+
+            let noticeText = tr('exc.ok_saved', { date: formatDateDE(dateIso) });
+            let noticeTone = 'info';
+            let noticeLink = null;
+
+            if (wantsReminder) {
+              try {
+                if (existingTaskId) {
+                  try { await deleteTaskBestEffort(existingTaskId); } catch { /* ignore */ }
+                }
+                const allCount = (state.base?.members || []).length;
+                const task = await createExceptionReminderTask({
+                  childName,
+                  dateIso,
+                  row,
+                  regularCell,
+                  isCancelled,
+                  subject,
+                  teacher,
+                  room,
+                  note,
+                  assigneeIds: selectedAssignees,
+                  allHouseholdSelected: allCount > 0 && selectedAssignees.length >= allCount,
+                  remindAtIso
+                });
+                if (task?.id) {
+                  patchObj.tid = Number(task.id);
+                  noticeText = tr('exc.ok_saved_rem', { date: formatDateDE(dateIso) });
+                  noticeLink = { href: `/tasks?open=${task.id}`, label: tr('dlg.upload.open_task') };
+                }
+              } catch (remErr) {
+                noticeTone = 'danger';
+                noticeText = tr('exc.err_rem_partial', { msg: remErr?.message || 'Error' });
+              }
+            }
+
+            await saveOneTimeSlotException(state.base, state.selectedMemberId, dateIso, state.model, row, patchObj);
+            close();
+            await reload(true, { silent: true });
+            showNotice(noticeText, noticeTone, noticeLink);
+          } catch (err) {
+            errEl.textContent = err?.message || tr('exc.err_save');
+            errEl.hidden = false;
+            submitBtn.disabled = false;
+          }
+        }, { signal });
+      }
+    });
   }
 
   function openConfirmCellPropagateDialog({
@@ -828,11 +1357,12 @@ export async function render(container, context) {
           onlyBtn.disabled = true;
           allBtn.disabled = true;
           try {
-            const nextRows = state.model.rows.map((r) => {
-              if (r.key !== rowKey) return r;
-              return { ...r, cells: { ...r.cells, [dayPos]: { subject, teacher: newTeacher, room: newRoom } } };
+            const nextRows = updateRowCellForDisplayedWeek(state.model.rows, rowKey, dayPos, {
+              subject,
+              teacher: newTeacher,
+              room: newRoom
             });
-            await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+            await saveRowsRespectingScope(nextRows);
             close();
             await reload(true, { silent: true });
             showNotice(tr('dlg.cell.ok_saved'));
@@ -848,9 +1378,10 @@ export async function render(container, context) {
           onlyBtn.disabled = true;
           allBtn.disabled = true;
           try {
-            let nextRows = state.model.rows.map((r) => {
-              if (r.key !== rowKey) return r;
-              return { ...r, cells: { ...r.cells, [dayPos]: { subject, teacher: newTeacher, room: newRoom } } };
+            let nextRows = updateRowCellForDisplayedWeek(state.model.rows, rowKey, dayPos, {
+              subject,
+              teacher: newTeacher,
+              room: newRoom
             });
             nextRows = updateSubjectDetailsInTimetableRows(nextRows, subject, {
               updateTeacher: teacherChanged,
@@ -858,7 +1389,7 @@ export async function render(container, context) {
               updateRoom: roomChanged,
               room: newRoom
             });
-            await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+            await saveRowsRespectingScope(nextRows);
             if (teacherChanged) {
               await saveChildSubjectTeacher(state.base, state.selectedMemberId, subject, newTeacher);
             }
@@ -878,7 +1409,8 @@ export async function render(container, context) {
 
   function openCellDialog(row, dayPos) {
     const dayInfo = getWeekday(dayPos);
-    const existing = row.cells[dayPos] || { subject: '', teacher: '', room: '' };
+    const activeWeekCells = getRowCellsForDisplayedWeek(row);
+    const existing = activeWeekCells[dayPos] || { subject: '', teacher: '', room: '' };
     const isEdit = Boolean(existing.subject || existing.teacher || existing.room);
 
     const termSubjects = collectCurrentTermSubjects();
@@ -1006,11 +1538,8 @@ export async function render(container, context) {
           clearBtn.addEventListener('click', async () => {
             clearBtn.disabled = true;
             try {
-              const nextRows = state.model.rows.map((r) => {
-                if (r.key !== row.key) return r;
-                return { ...r, cells: { ...r.cells, [dayPos]: null } };
-              });
-              await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+              const nextRows = updateRowCellForDisplayedWeek(state.model.rows, row.key, dayPos, null);
+              await saveRowsRespectingScope(nextRows);
               close();
               await reload(true, { silent: true });
               showNotice(tr('dlg.cell.ok_cleared'));
@@ -1046,11 +1575,12 @@ export async function render(container, context) {
           const roomChanged = isEdit && !subjectChanged && oldRoom !== room;
 
           const saveSingleCell = async ({ saveTeacherAsDefaultIfEmpty = true } = {}) => {
-            const nextRows = state.model.rows.map((r) => {
-              if (r.key !== row.key) return r;
-              return { ...r, cells: { ...r.cells, [dayPos]: { subject, teacher, room } } };
+            const nextRows = updateRowCellForDisplayedWeek(state.model.rows, row.key, dayPos, {
+              subject,
+              teacher,
+              room
             });
-            await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+            await saveRowsRespectingScope(nextRows);
             if (saveTeacherAsDefaultIfEmpty && teacher) {
               const uid = Number(state.selectedMemberId);
               const sKey = normalizeSubjectKey(subject);
@@ -1122,7 +1652,10 @@ export async function render(container, context) {
   function openPlanManageDialog() {
     if (!state.model?.pattern) return;
     const pat = state.model.pattern;
-    const currentSub = getSubtitle(pat);
+    const patMeta = getPatternTermMeta(state.base, pat);
+    const currentSub = patMeta ? (patMeta.sub || '') : getSubtitle(pat);
+    const curIsAb = isAbPattern(pat);
+    const curOddIsA = isOddWeekAParity(pat);
 
     openDialog({
       title: tr('dlg.manage.title'),
@@ -1131,6 +1664,31 @@ export async function render(container, context) {
           <div class="form-group">
             <label class="form-label" for="school-manage-sub">${esc(tr('dlg.create_plan.subtitle'))}</label>
             <input id="school-manage-sub" name="subtitle" type="text" class="form-input" maxlength="120" value="${esc(currentSub)}" placeholder="${esc(tr('dlg.manage.subtitle_ph'))}">
+          </div>
+          <div class="school-form-pair">
+            <div class="form-group">
+              <label class="form-label" for="school-manage-vfrom">${esc(tr('dlg.manage.valid_from'))}</label>
+              <input id="school-manage-vfrom" name="validFrom" type="date" class="form-input" value="${esc(pat.valid_from || '')}">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="school-manage-vuntil">${esc(tr('dlg.manage.valid_until'))}</label>
+              <input id="school-manage-vuntil" name="validUntil" type="date" class="form-input" value="${esc(pat.valid_until || '')}">
+            </div>
+          </div>
+          <p class="school-hint">${esc(tr('dlg.manage.valid_hint'))}</p>
+          <label class="school-switch-row">
+            <span class="school-switch-row__text">
+              <strong>${esc(tr('dlg.ab.toggle_title'))}</strong>
+              <span class="school-hint">${esc(curIsAb ? tr('dlg.ab.toggle_hint') : tr('dlg.ab.convert_hint'))}</span>
+            </span>
+            <input type="checkbox" name="isAb" class="school-toggle" data-manage-ab-toggle ${curIsAb ? 'checked' : ''}>
+          </label>
+          <div class="form-group" data-manage-ab-parity-wrap ${curIsAb ? '' : 'hidden'}>
+            <label class="form-label" for="school-manage-ab-parity">${esc(tr('dlg.ab.parity_label'))}</label>
+            <select id="school-manage-ab-parity" name="abParity" class="form-input">
+              <option value="odd" ${curOddIsA ? 'selected' : ''}>${esc(tr('dlg.ab.parity_odd_a'))}</option>
+              <option value="even" ${!curOddIsA ? 'selected' : ''}>${esc(tr('dlg.ab.parity_even_a'))}</option>
+            </select>
           </div>
           <label class="school-switch-row">
             <span class="school-switch-row__text">
@@ -1165,7 +1723,13 @@ export async function render(container, context) {
         const form = dialog.querySelector('#school-manage-form');
         const errEl = dialog.querySelector('[data-form-error]');
         const delBtn = dialog.querySelector('[data-plan-delete]');
+        const abToggle = dialog.querySelector('[data-manage-ab-toggle]');
+        const abParityWrap = dialog.querySelector('[data-manage-ab-parity-wrap]');
         let confirmArmed = false;
+
+        abToggle?.addEventListener('change', () => {
+          if (abParityWrap) abParityWrap.hidden = !abToggle.checked;
+        }, { signal });
 
         dialog.querySelector('a.school-settings-link')?.addEventListener('click', () => {
           close();
@@ -1184,11 +1748,13 @@ export async function render(container, context) {
           }
           delBtn.disabled = true;
           try {
-            await deletePattern(state.base, pat.id, state.selectedMemberId);
+            const delRes = await deletePattern(state.base, pat.id, state.selectedMemberId);
             close();
             state.editMode = false;
+            state.selectedPatternId = null;
+            state.patternPinnedByUser = false;
             await reload(true, { silent: true });
-            showNotice(tr('dlg.manage.ok_deleted'));
+            showNotice(delRes?.reopenedPredecessor ? tr('dlg.manage.ok_deleted_reopened') : tr('dlg.manage.ok_deleted'));
           } catch (err) {
             errEl.textContent = err?.message || tr('dlg.manage.err_delete');
             errEl.hidden = false;
@@ -1205,17 +1771,75 @@ export async function render(container, context) {
           try {
             const fd = new FormData(form);
             const sub = String(fd.get('subtitle') || '').trim();
+            const nextValidFrom = String(fd.get('validFrom') || '').trim() || null;
+            const nextValidUntil = String(fd.get('validUntil') || '').trim() || null;
+            if (nextValidFrom && nextValidUntil && nextValidUntil < nextValidFrom) {
+              errEl.textContent = tr('dlg.manage.err_valid_order');
+              errEl.hidden = false;
+              submitBtn.disabled = false;
+              return;
+            }
+
             const prefix = tr('common.pattern_prefix');
-            const nextName = sub ? `${prefix} · ${sub}` : prefix;
+            const nameParts = [prefix];
+            if (patMeta?.y) nameParts.push(patMeta.y);
+            if (patMeta?.t === 1) nameParts.push(tr('grades.term_1_short'));
+            else if (patMeta?.t === 2) nameParts.push(tr('grades.term_2_short'));
+            if (sub) nameParts.push(sub);
+            const nextName = nameParts.join(' · ');
             const nextActive = fd.get('isShared') === 'on';
+            const nextIsAb = fd.get('isAb') === 'on';
+            const nextOddIsA = String(fd.get('abParity') || 'odd') !== 'even';
+            const nextAnchor = nextIsAb
+              ? (nextOddIsA ? ANCHOR_ODD_MONDAY : ANCHOR_EVEN_MONDAY)
+              : (pat.anchor_date || ANCHOR_EVEN_MONDAY);
+
+            const candidateBounds = { valid_from: nextValidFrom, valid_until: nextValidUntil };
             if (nextActive) {
               for (const other of getMemberPatterns(state.base, state.selectedMemberId)) {
-                if (Number(other.id) !== Number(pat.id) && other.is_active) {
+                if (Number(other.id) !== Number(pat.id) && other.is_active && patternsOverlap(candidateBounds, other)) {
                   try { await updatePatternMeta(other.id, { is_active: false }); } catch { /* ignore */ }
                 }
               }
             }
-            await updatePatternMeta(pat.id, { name: nextName.slice(0, 200), is_active: nextActive });
+
+            const metaPatch = {
+              name: nextName.slice(0, 200),
+              is_active: nextActive,
+              anchor_date: nextAnchor,
+              valid_from: nextValidFrom,
+              valid_until: nextValidUntil
+            };
+
+            if (curIsAb && !nextIsAb) {
+              await persistTimetable(state.base, pat.id, state.model.rows, state.selectedMemberId, 7);
+              await updatePatternMeta(pat.id, { ...metaPatch, cycle_length: 7 });
+            } else if (!curIsAb && nextIsAb) {
+              await updatePatternMeta(pat.id, { ...metaPatch, cycle_length: 14 });
+              const clonedRows = state.model.rows.map((r) => {
+                if (r.kind !== 'lesson') return r;
+                const srcA = r.cellsA || r.cells || {};
+                const copyB = {
+                  0: srcA[0] ? { ...srcA[0] } : null,
+                  1: srcA[1] ? { ...srcA[1] } : null,
+                  2: srcA[2] ? { ...srcA[2] } : null,
+                  3: srcA[3] ? { ...srcA[3] } : null,
+                  4: srcA[4] ? { ...srcA[4] } : null
+                };
+                return { ...r, cellsB: copyB };
+              });
+              await persistTimetable(state.base, pat.id, clonedRows, state.selectedMemberId, 14);
+            } else {
+              await updatePatternMeta(pat.id, metaPatch);
+            }
+
+            if (patMeta?.y || patMeta?.t || sub) {
+              await savePatternTermMeta(state.base, state.selectedMemberId, pat.id, {
+                y: patMeta?.y || '',
+                t: patMeta?.t || null,
+                sub
+              });
+            }
             close();
             await reload(true, { silent: true });
             showNotice(nextActive ? tr('dlg.manage.ok_shared') : tr('dlg.manage.ok_private'));
@@ -1236,8 +1860,9 @@ export async function render(container, context) {
     try {
       const nextActive = !state.model.isShared;
       if (nextActive) {
+        const curPat = state.model.pattern;
         for (const other of getMemberPatterns(state.base, state.selectedMemberId)) {
-          if (Number(other.id) !== Number(state.model.pattern.id) && other.is_active) {
+          if (Number(other.id) !== Number(curPat.id) && other.is_active && patternsOverlap(curPat, other)) {
             try { await updatePatternMeta(other.id, { is_active: false }); } catch { /* ignore */ }
           }
         }
@@ -2244,11 +2869,12 @@ export async function render(container, context) {
           onlyBtn.disabled = true;
           bothBtn.disabled = true;
           try {
-            const nextRows = state.model.rows.map((r) => {
-              if (r.key !== rowKey) return r;
-              return { ...r, cells: { ...r.cells, [dayPos]: { subject: newSubject, teacher, room } } };
+            const nextRows = updateRowCellForDisplayedWeek(state.model.rows, rowKey, dayPos, {
+              subject: newSubject,
+              teacher,
+              room
             });
-            await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+            await saveRowsRespectingScope(nextRows);
             close();
             await reload(true, { silent: true });
             showNotice(tr('dlg.cell.ok_saved'));
@@ -2264,15 +2890,16 @@ export async function render(container, context) {
           onlyBtn.disabled = true;
           bothBtn.disabled = true;
           try {
-            let nextRows = state.model.rows.map((r) => {
-              if (r.key !== rowKey) return r;
-              return { ...r, cells: { ...r.cells, [dayPos]: { subject: newSubject, teacher, room } } };
+            let nextRows = updateRowCellForDisplayedWeek(state.model.rows, rowKey, dayPos, {
+              subject: newSubject,
+              teacher,
+              room
             });
             const renameAllTt = Boolean(allTtChk?.checked);
             if (renameAllTt) {
               nextRows = renameSubjectInTimetableRows(nextRows, oldSubject, newSubject);
             }
-            await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+            await saveRowsRespectingScope(nextRows);
             await renameSubjectInChildGrades(
               state.base,
               state.selectedMemberId,
@@ -2745,7 +3372,9 @@ export async function render(container, context) {
     const oldName = subject.name;
     const oldTeacher = getChildSubjectTeacher(state.base, state.selectedMemberId, oldName, state.model);
     const hasGrades = subject.allExams.length > 0 || Boolean(subject.r1 || subject.r2);
-    const ttCount = countSubjectInTimetable(state.model, oldName);
+    const acrossStats = countSubjectAcrossMemberPatterns(state.base, state.selectedMemberId, oldName);
+    const ttCount = acrossStats.totalCells;
+    const ttPlanCount = acrossStats.patternIds.length;
     const dlTeachers = state.suggestions.teachers.map((s) => `<option value="${esc(s)}"></option>`).join('');
 
     openDialog({
@@ -2848,12 +3477,13 @@ export async function render(container, context) {
             return;
           }
 
-          if (nameChanged && ttCount > 0 && state.model?.pattern && canWriteSelected()) {
+          if (nameChanged && ttCount > 0 && canWriteSelected()) {
             close();
             openConfirmGradesRenameDialog({
               oldName,
               newName,
               ttCount,
+              ttPlanCount,
               newTeacher,
               teacherChanged,
               syncTeacherToTt
@@ -2878,11 +3508,10 @@ export async function render(container, context) {
             if (teacherChanged) {
               await saveChildSubjectTeacher(state.base, state.selectedMemberId, newName, newTeacher);
               if (syncTeacherToTt) {
-                const nextRows = updateSubjectDetailsInTimetableRows(state.model.rows, oldName, {
+                await updateSubjectAcrossMemberPatterns(state.base, state.selectedMemberId, oldName, {
                   updateTeacher: true,
                   teacher: newTeacher
                 });
-                await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
               }
             }
             close();
@@ -2898,16 +3527,19 @@ export async function render(container, context) {
     });
   }
 
-  function openConfirmGradesRenameDialog({ oldName, newName, ttCount, newTeacher = '', teacherChanged = false, syncTeacherToTt = false }) {
+  function openConfirmGradesRenameDialog({ oldName, newName, ttCount, ttPlanCount = 1, newTeacher = '', teacherChanged = false, syncTeacherToTt = false }) {
     const member = state.visibleMembers.find((m) => Number(m.id) === Number(state.selectedMemberId));
     const memberName = member?.display_name || tr('common.child');
+    const bodyMsg = ttPlanCount > 1
+      ? tr('dlg.rename_gr.body_multi', { old: oldName, count: ttCount, plans: ttPlanCount, name: memberName, new: newName })
+      : tr('dlg.rename_gr.body', { old: oldName, count: ttCount, name: memberName, new: newName });
 
     openDialog({
       title: tr('dlg.rename_gr.title'),
       bodyHtml: `
         <div class="school-form">
           <p class="school-hint" style="font-size:var(--type-secondary);color:var(--color-text-primary);">
-            ${esc(tr('dlg.rename_gr.body', { old: oldName, count: ttCount, name: memberName, new: newName }))}
+            ${esc(bodyMsg)}
           </p>
           <p class="school-form-error" data-form-error hidden></p>
         </div>
@@ -2956,14 +3588,11 @@ export async function render(container, context) {
           onlyBtn.disabled = true;
           bothBtn.disabled = true;
           try {
-            let nextRows = renameSubjectInTimetableRows(state.model.rows, oldName, newName);
-            if (syncTeacherToTt) {
-              nextRows = updateSubjectDetailsInTimetableRows(nextRows, newName, {
-                updateTeacher: true,
-                teacher: newTeacher
-              });
-            }
-            await persistTimetable(state.base, state.model.pattern.id, nextRows, state.selectedMemberId);
+            await updateSubjectAcrossMemberPatterns(state.base, state.selectedMemberId, oldName, {
+              newName,
+              updateTeacher: syncTeacherToTt,
+              teacher: newTeacher
+            });
             await renameSubjectInChildGrades(
               state.base,
               state.selectedMemberId,
@@ -3540,29 +4169,156 @@ export async function render(container, context) {
     `;
   }
 
+  function renderWeekNavAndBanners(editable) {
+    const mondayIso = state.displayedWeekMonday;
+    const currentMonday = getMondayOfWeek(toIsoDate());
+    const isCurrentWeek = mondayIso === currentMonday;
+    const kw = getIsoWeekNumber(mondayIso);
+    const weekLabel = formatWeekRangeLabel(mondayIso);
+    const weekLetter = getDisplayedWeekLetter();
+    const weekBadge = weekLetter
+      ? tr(weekLetter === 'A' ? 'week.ab_a' : 'week.ab_b')
+      : '';
+    const otherWeekLabel = weekLetter === 'A' ? tr('week.ab_b') : tr('week.ab_a');
+
+    const holInfo = analyzeWeekHolidays(mondayIso, state.weekHolidays);
+
+    return `
+      <div class="school-week-bar" data-week-stepper>
+        <div class="school-week-stepper" role="group" aria-label="${esc(tr('week.nav_aria'))}">
+          <button
+            type="button"
+            class="btn btn--icon btn--secondary school-week-stepper__arrow"
+            data-week-prev
+            aria-label="${esc(tr('week.prev'))}"
+            title="${esc(tr('week.prev'))}"
+            aria-keyshortcuts="ArrowLeft"
+          >${iconSvg('chevronLeft', 16)}</button>
+          ${!isCurrentWeek ? `
+            <button type="button" class="school-week-stepper__value school-week-stepper__value--btn" data-week-today title="${esc(tr('week.today_title'))}">
+              <span class="school-week-stepper__dates">${esc(weekLabel)}</span>
+              <span class="school-week-stepper__meta">
+                <span>${esc(tr('week.kw', { n: kw }))}</span>
+                ${weekBadge ? `<span class="school-ab-badge school-ab-badge--${weekLetter.toLowerCase()}">${esc(weekBadge)}</span>` : ''}
+              </span>
+            </button>
+          ` : `
+            <span class="school-week-stepper__value">
+              <span class="school-week-stepper__dates">${esc(weekLabel)}</span>
+              <span class="school-week-stepper__meta">
+                <span>${esc(tr('week.kw', { n: kw }))}</span>
+                ${weekBadge ? `<span class="school-ab-badge school-ab-badge--${weekLetter.toLowerCase()}">${esc(weekBadge)}</span>` : ''}
+              </span>
+            </span>
+          `}
+          <button
+            type="button"
+            class="btn btn--icon btn--secondary school-week-stepper__arrow"
+            data-week-next
+            aria-label="${esc(tr('week.next'))}"
+            title="${esc(tr('week.next'))}"
+            aria-keyshortcuts="ArrowRight"
+          >${iconSvg('chevronRight', 16)}</button>
+          <button
+            type="button"
+            class="btn btn--secondary btn--sm school-week-stepper__today ${isCurrentWeek ? 'is-current' : 'is-away'}"
+            data-week-today
+            title="${esc(tr('week.today_title'))}"
+            ${isCurrentWeek ? 'disabled' : ''}
+          >${esc(tr('week.today'))}</button>
+        </div>
+
+        ${editable && weekLetter ? `
+          <button type="button" class="school-ab-jump-btn" data-week-jump-ab title="${esc(tr('week.jump_other_ab', { week: otherWeekLabel }))}">
+            <span>${esc(tr('week.jump_other_ab', { week: otherWeekLabel }))}</span>
+          </button>
+        ` : ''}
+      </div>
+
+      ${editable ? `
+        <div class="school-edit-scope-bar" role="group" aria-label="${esc(tr('edit.scope_label'))}">
+          <span class="school-edit-scope-bar__label">${esc(tr('edit.scope_label'))}</span>
+          <div class="school-term-seg">
+            <button
+              type="button"
+              class="school-term-seg__btn ${state.editScope === 'all' ? 'is-active' : ''}"
+              data-edit-scope="all"
+            >${esc(tr('edit.scope_all'))}</button>
+            <button
+              type="button"
+              class="school-term-seg__btn ${state.editScope === 'future' ? 'is-active' : ''}"
+              data-edit-scope="future"
+            >${esc(tr('edit.scope_future'))}</button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${holInfo.hasAny ? `
+        <div class="school-holiday-banner school-holiday-banner--${esc(holInfo.kind)}" role="status">
+          ${iconSvg('sun', 16)}
+          <span>${esc(holInfo.bannerText)}</span>
+        </div>
+      ` : ''}
+    `;
+  }
+
   function renderTodayStrip(editable) {
     if (!state.model) return '';
-    const todayPos = getTodayWeekdayPos();
+    const todayIso = toIsoDate();
+    const tomorrowIso = addDaysIso(todayIso, 1);
     const nowMin = getCurrentMinutes();
-    const summary = computeDaySummary(state.model, todayPos, nowMin);
+
+    const todayPat = resolvePatternForDate(state.base, state.selectedMemberId, todayIso, state.model.pattern.id);
+    const todayModel = todayPat && Number(todayPat.id) === Number(state.model.pattern.id)
+      ? state.model
+      : (todayPat
+          ? buildTimetableModel(todayPat, state.base.daysByPattern.get(Number(todayPat.id)) || [], state.base.shiftTypeById, state.base.fields, getPlanExtrasForPattern(state.base, todayPat))
+          : state.model);
+    const tomorrowPat = resolvePatternForDate(state.base, state.selectedMemberId, tomorrowIso, state.model.pattern.id);
+    const tomorrowModel = tomorrowPat && Number(tomorrowPat.id) === Number(todayModel.pattern.id)
+      ? todayModel
+      : (tomorrowPat
+          ? buildTimetableModel(tomorrowPat, state.base.daysByPattern.get(Number(tomorrowPat.id)) || [], state.base.shiftTypeById, state.base.fields, getPlanExtrasForPattern(state.base, tomorrowPat))
+          : todayModel);
+
+    const todayHols = getHolidaysOnDate(state.todayTomorrowHolidays, todayIso);
+    const tomorrowHols = getHolidaysOnDate(state.todayTomorrowHolidays, tomorrowIso);
+    const summary = computeEffectiveDaySummary(state.base, state.selectedMemberId, todayIso, todayModel, nowMin);
+    const tomorrowChanges = summarizeDateChanges(state.base, state.selectedMemberId, tomorrowIso, tomorrowModel);
+
     const memberPatterns = getMemberPatterns(state.base, state.selectedMemberId);
     const planLabel = getPatternDisplayLabel(state.base, state.model.pattern);
     const showSingleTag = memberPatterns.length === 1 && planLabel && planLabel !== tr('common.pattern_prefix');
 
+    const todayDow = getTodayWeekdayPos();
     let todayText = '';
-    if (summary.isWeekend) {
-      const monSummary = computeDaySummary(state.model, 0, null);
-      todayText = monSummary.hasSchool
-        ? tr('tt.weekend_mon', { time: monSummary.first.startTime, n: monSummary.first.lessonNumber })
-        : tr('tt.weekend_none');
+    if (todayHols.length > 0) {
+      const hName = todayHols.find((h) => h.type === 'school')?.name || todayHols[0].name;
+      todayText = tr('hol.today_strip', { name: hName });
+    } else if (summary.isWeekend) {
+      const nextMonIso = addDaysIso(getMondayOfWeek(todayIso), 7);
+      const monHols = getHolidaysOnDate(state.todayTomorrowHolidays, nextMonIso);
+      if (monHols.length > 0) {
+        const mhName = monHols.find((h) => h.type === 'school')?.name || monHols[0].name;
+        todayText = tr('tt.weekend_mon_hol', { name: mhName });
+      } else {
+        const monPat = resolvePatternForDate(state.base, state.selectedMemberId, nextMonIso, state.model.pattern.id);
+        const monModel = monPat
+          ? buildTimetableModel(monPat, state.base.daysByPattern.get(Number(monPat.id)) || [], state.base.shiftTypeById, state.base.fields, getPlanExtrasForPattern(state.base, monPat))
+          : todayModel;
+        const monSummary = computeEffectiveDaySummary(state.base, state.selectedMemberId, nextMonIso, monModel, null);
+        todayText = monSummary.hasSchool
+          ? tr('tt.weekend_mon', { time: monSummary.first.startTime, n: monSummary.first.lessonNumber })
+          : tr('tt.weekend_none');
+      }
     } else if (!summary.hasSchool) {
-      todayText = tr('tt.today_none', { day: getWeekday(todayPos).full });
+      todayText = tr('tt.today_none', { day: getWeekday(todayDow).full });
     } else {
       const livePart = summary.current
         ? tr('tt.today_now', { subject: summary.current.subject, room: summary.current.room ? ` (${summary.current.room})` : '' })
         : (summary.next ? tr('tt.today_next', { subject: summary.next.subject, time: summary.next.startTime }) : '');
       todayText = tr('tt.today_summary', {
-        day: getWeekday(todayPos).full,
+        day: getWeekday(todayDow).full,
         start: summary.first.startTime,
         start_n: summary.first.lessonNumber,
         end: summary.last.endTime,
@@ -3571,33 +4327,45 @@ export async function render(container, context) {
       });
     }
 
+    const changeBanners = [];
+    if (summary.changes.length > 0 && todayHols.length === 0) {
+      changeBanners.push(tr('notice.today_changed', { summary: summary.changes.join(' · ') }));
+    }
+    if (tomorrowChanges.length > 0 && tomorrowHols.length === 0) {
+      changeBanners.push(tr('notice.tomorrow_changed', { summary: tomorrowChanges.join(' · ') }));
+    }
+
     return `
       <div class="school-meta-strip">
-        <div class="school-meta-strip__summary">
-          ${iconSvg('clock', 15)}
-          <span>${esc(todayText)}</span>
-          ${showSingleTag ? `<span class="school-tag">${esc(planLabel)}</span>` : ''}
+        <div class="school-meta-strip__left">
+          <div class="school-meta-strip__summary">
+            ${iconSvg(todayHols.length > 0 ? 'sun' : 'clock', 15)}
+            <span>${esc(todayText)}</span>
+            ${showSingleTag ? `<span class="school-tag">${esc(planLabel)}</span>` : ''}
+          </div>
+          ${changeBanners.length > 0 ? `
+            <div class="school-meta-strip__changes">
+              ${changeBanners.map((txt) => `
+                <span class="school-change-pill">
+                  ${iconSvg('bell', 13)}
+                  <span>${esc(txt)}</span>
+                </span>
+              `).join('')}
+            </div>
+          ` : ''}
         </div>
         <div class="school-meta-strip__right">
           ${memberPatterns.length > 1 ? `
             <select class="form-input school-plan-select" aria-label="${esc(tr('tt.plan_select_aria'))}" data-select-pattern>
               ${memberPatterns.map((p) => {
                 const lbl = getPatternDisplayLabel(state.base, p);
+                const range = p.valid_from ? ` (${formatDateCompact(p.valid_from)}–${p.valid_until ? formatDateCompact(p.valid_until) : ''})` : '';
                 const activeSuffix = p.is_active ? ` (${tr('tt.plan_active_tag')})` : '';
-                return `<option value="${p.id}" ${Number(p.id) === Number(state.model.pattern.id) ? 'selected' : ''}>${esc(lbl + activeSuffix)}</option>`;
+                return `<option value="${p.id}" ${Number(p.id) === Number(state.model.pattern.id) ? 'selected' : ''}>${esc(lbl + range + activeSuffix)}</option>`;
               }).join('')}
             </select>
           ` : ''}
           ${editable ? `
-            <button
-              type="button"
-              class="school-new-term-pill"
-              data-action="new-term-plan"
-              title="${esc(tr('tt.new_term_title'))}"
-            >
-              ${iconSvg('plus', 14)}
-              <span>${esc(tr('tt.new_term_btn'))}</span>
-            </button>
             <button
               type="button"
               class="school-vis-pill ${state.model.isShared ? 'is-shared' : 'is-private'}"
@@ -3620,8 +4388,11 @@ export async function render(container, context) {
   }
 
   function renderDesktopGrid(editable) {
-    const todayPos = getTodayWeekdayPos();
+    const todayIso = toIsoDate();
     const weekdays = getWeekdays();
+    const weekDates = getWeekDatesMonFri(state.displayedWeekMonday);
+    const holInfo = analyzeWeekHolidays(state.displayedWeekMonday, state.weekHolidays);
+    const canWrite = canWriteSelected();
     const rows = state.model.rows;
 
     if (rows.length === 0) {
@@ -3631,7 +4402,7 @@ export async function render(container, context) {
           <h2 class="school-empty-card__title">${esc(tr('tt.no_rows_title'))}</h2>
           <p class="school-empty-card__desc">${esc(editable
             ? tr('tt.no_rows_desc_edit', { minutes: getDefaults(state.base).lessonMinutes })
-            : (canWriteSelected() ? tr('tt.no_rows_desc_locked') : tr('tt.no_rows_desc_ro')))}</p>
+            : (canWrite ? tr('tt.no_rows_desc_locked') : tr('tt.no_rows_desc_ro')))}</p>
           ${editable ? `
             <div class="school-empty-card__actions">
               <button type="button" class="btn btn--primary" data-action="add-lesson">${iconSvg('plus', 16)}<span>${esc(tr('tt.add_lesson'))}</span></button>
@@ -3649,12 +4420,20 @@ export async function render(container, context) {
             <tr>
               <th class="school-th school-th--time">${esc(tr('tt.col_time'))}</th>
               ${weekdays.map((d) => {
-                const isToday = d.pos === todayPos;
+                const dateIso = weekDates[d.pos];
+                const isToday = dateIso === todayIso;
+                const isHol = holInfo.offMask[d.pos];
+                const dayHols = holInfo.byPos[d.pos];
+                const holTag = isHol
+                  ? (dayHols.some((h) => h.type === 'school') ? tr('hol.tag_school') : tr('hol.tag_public'))
+                  : '';
                 return `
-                  <th class="school-th ${isToday ? 'school-th--today' : ''}">
+                  <th class="school-th ${isToday ? 'school-th--today' : ''} ${isHol ? 'school-th--holiday' : ''}">
                     <span class="school-day-head">
                       <span class="school-day-head__name">${esc(d.full)}</span>
+                      <span class="school-day-head__date">${esc(formatDateCompact(dateIso))}</span>
                       ${isToday ? `<span class="school-today-badge">${esc(tr('common.today'))}</span>` : ''}
+                      ${isHol ? `<span class="school-hol-tag">${esc(holTag)}</span>` : ''}
                     </span>
                   </th>
                 `;
@@ -3696,6 +4475,8 @@ export async function render(container, context) {
                 `;
               }
 
+              const activeWeekCells = getRowCellsForDisplayedWeek(row);
+
               return `
                 <tr class="school-row school-row--lesson">
                   <td class="school-td school-td--time">
@@ -3712,22 +4493,26 @@ export async function render(container, context) {
                     `}
                   </td>
                   ${weekdays.map((d) => {
-                    const cell = row.cells[d.pos];
-                    const isToday = d.pos === todayPos;
-                    if (cell && cell.subject) {
-                      const edgeColor = getSubjectColor(state.base, cell.subject);
-                      const metaParts = [cell.room, cell.teacher].filter(Boolean);
-                      const metaStr = metaParts.join(' · ');
-                      const fullTitle = [cell.subject, cell.room, cell.teacher].filter(Boolean).join(' · ');
-                      const inner = `
-                        <span class="school-lesson-card__body">
-                          <span class="school-lesson__subject" data-fit-subject="${esc(cell.subject)}"><span class="school-line">${esc(cell.subject)}</span></span>
-                          ${metaStr ? `<span class="school-lesson__meta">${esc(metaStr)}</span>` : ''}
-                        </span>
-                      `;
-                      return `
-                        <td class="school-td ${isToday ? 'school-td--today' : ''}">
-                          ${editable ? `
+                    const dateIso = weekDates[d.pos];
+                    const isToday = dateIso === todayIso;
+                    const isHol = holInfo.offMask[d.pos];
+                    const regCell = activeWeekCells[d.pos] || null;
+                    const tdClass = `school-td ${isToday ? 'school-td--today' : ''} ${isHol ? 'school-td--holiday' : ''}`;
+
+                    if (editable) {
+                      if (regCell && regCell.subject) {
+                        const edgeColor = getSubjectColor(state.base, regCell.subject);
+                        const metaParts = [regCell.room, regCell.teacher].filter(Boolean);
+                        const metaStr = metaParts.join(' · ');
+                        const fullTitle = [regCell.subject, regCell.room, regCell.teacher].filter(Boolean).join(' · ');
+                        const inner = `
+                          <span class="school-lesson-card__body">
+                            <span class="school-lesson__subject" data-fit-subject="${esc(regCell.subject)}"><span class="school-line">${esc(regCell.subject)}</span></span>
+                            ${metaStr ? `<span class="school-lesson__meta">${esc(metaStr)}</span>` : ''}
+                          </span>
+                        `;
+                        return `
+                          <td class="${tdClass}">
                             <button
                               type="button"
                               class="school-lesson-card"
@@ -3736,15 +4521,11 @@ export async function render(container, context) {
                               data-edit-cell="${esc(row.key)}"
                               data-day-pos="${d.pos}"
                             >${inner}</button>
-                          ` : `
-                            <div class="school-lesson-card is-static" style="--lesson-edge:${esc(edgeColor)}" title="${esc(fullTitle)}">${inner}</div>
-                          `}
-                        </td>
-                      `;
-                    }
-                    return `
-                      <td class="school-td ${isToday ? 'school-td--today' : ''}">
-                        ${editable ? `
+                          </td>
+                        `;
+                      }
+                      return `
+                        <td class="${tdClass}">
                           <button
                             type="button"
                             class="school-empty-cell"
@@ -3752,7 +4533,82 @@ export async function render(container, context) {
                             data-day-pos="${d.pos}"
                             aria-label="${esc(tr('tt.edit_cell_aria', { day: d.full, n: row.lessonNumber }))}"
                           >${iconSvg('plus', 14)}</button>
-                        ` : '<div class="school-empty-cell is-static" aria-hidden="true"></div>'}
+                        </td>
+                      `;
+                    }
+
+                    const resolved = resolveCellForDate(state.base, state.selectedMemberId, dateIso, row, regCell);
+                    const displayCell = resolved.isCancelled ? regCell : resolved.effective;
+
+                    if (displayCell && displayCell.subject) {
+                      const isOnceChanged = Boolean(!resolved.isCancelled && (resolved.isModified || resolved.isAdded));
+                      const colorSubject = (resolved.isModified && regCell?.subject) ? regCell.subject : displayCell.subject;
+                      const edgeColor = getSubjectColor(state.base, colorSubject);
+                      const metaParts = [
+                        resolved.exception?.n || '',
+                        displayCell.room,
+                        displayCell.teacher
+                      ].filter(Boolean);
+                      const metaStr = metaParts.join(' · ');
+                      const statusTitle = resolved.isCancelled
+                        ? tr('exc.badge_cancelled')
+                        : (resolved.isAdded
+                            ? tr('exc.badge_added')
+                            : (resolved.isModified ? tr('exc.badge_changed') : ''));
+                      const fullTitle = [
+                        displayCell.subject,
+                        statusTitle,
+                        ...metaParts
+                      ].filter(Boolean).join(' · ');
+                      const stateCls = resolved.isCancelled
+                        ? ' is-cancelled'
+                        : (isOnceChanged ? ' is-once-changed' : '');
+                      const badgeHtml = resolved.isCancelled
+                        ? `<span class="school-lesson-flag school-lesson-flag--cancel">${esc(tr('exc.badge_cancelled'))}</span>`
+                        : '';
+
+                      const inner = `
+                        <span class="school-lesson-card__body">
+                          <span class="school-lesson__title-row">
+                            <span class="school-lesson__subject" data-fit-subject="${esc(displayCell.subject)}"><span class="school-line">${esc(displayCell.subject)}</span></span>
+                            ${isOnceChanged ? `<span class="school-once-icon" aria-hidden="true">${iconSvg('repeatOff', 13)}</span>` : ''}
+                          </span>
+                          ${metaStr ? `<span class="school-lesson__meta">${esc(metaStr)}</span>` : ''}
+                          ${badgeHtml}
+                        </span>
+                      `;
+                      return `
+                        <td class="${tdClass}">
+                          ${canWrite ? `
+                            <button
+                              type="button"
+                              class="school-lesson-card${stateCls}"
+                              style="--lesson-edge:${esc(edgeColor)}"
+                              title="${esc(fullTitle)}"
+                              data-once-cell="${esc(row.key)}"
+                              data-day-pos="${d.pos}"
+                              data-date-iso="${esc(dateIso)}"
+                            >${inner}</button>
+                          ` : `
+                            <div class="school-lesson-card is-static${stateCls}" style="--lesson-edge:${esc(edgeColor)}" title="${esc(fullTitle)}">${inner}</div>
+                          `}
+                        </td>
+                      `;
+                    }
+
+                    return `
+                      <td class="${tdClass}">
+                        ${canWrite ? `
+                          <button
+                            type="button"
+                            class="school-empty-cell school-empty-cell--once"
+                            data-once-cell="${esc(row.key)}"
+                            data-day-pos="${d.pos}"
+                            data-date-iso="${esc(dateIso)}"
+                            title="${esc(tr('exc.tap_hint_empty'))}"
+                            aria-label="${esc(tr('tt.edit_cell_aria', { day: d.full, n: row.lessonNumber }))}"
+                          ><span class="school-empty-cell__label">${esc(tr('tt.free_period'))}</span></button>
+                        ` : `<div class="school-empty-cell school-empty-cell--once is-static"><span class="school-empty-cell__label">${esc(tr('tt.free_period'))}</span></div>`}
                       </td>
                     `;
                   }).join('')}
@@ -3766,9 +4622,14 @@ export async function render(container, context) {
   }
 
   function renderMobileDayList(editable) {
-    const todayPos = getTodayWeekdayPos();
+    const todayIso = toIsoDate();
     const weekdays = getWeekdays();
+    const weekDates = getWeekDatesMonFri(state.displayedWeekMonday);
+    const holInfo = analyzeWeekHolidays(state.displayedWeekMonday, state.weekHolidays);
     const activeDay = state.selectedMobileDay;
+    const activeDateIso = weekDates[activeDay];
+    const activeDayIsHol = holInfo.offMask[activeDay];
+    const canWrite = canWriteSelected();
     const rows = state.model.rows;
 
     return `
@@ -3776,16 +4637,18 @@ export async function render(container, context) {
         <div class="school-day-tabs" role="tablist" aria-label="${esc(tr('tt.mobile_day_aria'))}">
           ${weekdays.map((d) => {
             const selected = d.pos === activeDay;
-            const isToday = d.pos === todayPos;
+            const isToday = weekDates[d.pos] === todayIso;
+            const isHol = holInfo.offMask[d.pos];
             return `
               <button
                 type="button"
                 role="tab"
                 aria-selected="${selected ? 'true' : 'false'}"
-                class="school-day-tab ${selected ? 'is-active' : ''} ${isToday ? 'is-today' : ''}"
+                class="school-day-tab ${selected ? 'is-active' : ''} ${isToday ? 'is-today' : ''} ${isHol ? 'is-holiday' : ''}"
                 data-mobile-day="${d.pos}"
               >
                 <span>${esc(d.short)}</span>
+                <span class="school-day-tab__num">${esc(weekDates[d.pos].slice(8))}</span>
                 ${isToday ? '<span class="school-day-tab__dot" aria-hidden="true"></span>' : ''}
               </button>
             `;
@@ -3797,7 +4660,7 @@ export async function render(container, context) {
             <p class="school-empty-card__desc">${esc(tr('tt.mobile_no_rows'))}</p>
           </div>
         ` : `
-          <div class="row-carrier school-mobile-list">
+          <div class="row-carrier school-mobile-list ${activeDayIsHol ? 'school-mobile-list--holiday' : ''}">
             ${rows.map((row) => {
               if (row.kind === 'break') {
                 return `
@@ -3819,14 +4682,43 @@ export async function render(container, context) {
                 `;
               }
 
-              const cell = row.cells[activeDay];
-              const hasContent = Boolean(cell && cell.subject);
-              const edgeColor = hasContent ? getSubjectColor(state.base, cell.subject) : '';
-              const metaParts = hasContent ? [cell.room, cell.teacher].filter(Boolean) : [];
+              const activeWeekCells = getRowCellsForDisplayedWeek(row);
+              const regCell = activeWeekCells[activeDay] || null;
+              const resolved = editable
+                ? { regular: regCell, effective: regCell, exception: null, isCancelled: false, isModified: false, isAdded: false }
+                : resolveCellForDate(state.base, state.selectedMemberId, activeDateIso, row, regCell);
+              const displayCell = resolved.isCancelled ? regCell : resolved.effective;
+              const hasContent = Boolean(displayCell && displayCell.subject);
+              const isOnceChanged = Boolean(hasContent && !resolved.isCancelled && (resolved.isModified || resolved.isAdded));
+              const colorSubject = (resolved.isModified && regCell?.subject) ? regCell.subject : displayCell?.subject;
+              const edgeColor = hasContent ? getSubjectColor(state.base, colorSubject) : '';
+              const metaParts = hasContent
+                ? [
+                    resolved.isCancelled ? tr('exc.badge_cancelled') : '',
+                    resolved.exception?.n || '',
+                    displayCell.room,
+                    displayCell.teacher
+                  ].filter(Boolean)
+                : [];
               const metaStr = metaParts.join(' · ');
+              const rowStateCls = resolved.isCancelled
+                ? ' is-cancelled'
+                : (isOnceChanged ? ' is-once-changed' : '');
+
+              const mainInner = hasContent
+                ? `
+                  <span class="school-mobile-row__title-row">
+                    <span class="school-mobile-row__subject" data-fit-subject="${esc(displayCell.subject)}"><span class="school-line">${esc(displayCell.subject)}</span></span>
+                    ${isOnceChanged ? `<span class="school-once-icon" aria-hidden="true">${iconSvg('repeatOff', 14)}</span>` : ''}
+                  </span>
+                  ${metaStr ? `<span class="school-mobile-row__meta">${esc(metaStr)}</span>` : ''}
+                `
+                : (editable
+                    ? `<span class="school-mobile-row__empty school-mobile-row__empty--edit">${iconSvg('plus', 14)}<span>${esc(tr('tt.free_period_tap'))}</span></span>`
+                    : `<span class="school-mobile-row__empty">${esc(tr('tt.free_period'))}</span>`);
 
               return `
-                <div class="school-mobile-row ${hasContent ? 'has-lesson' : 'is-free'}" ${hasContent ? `style="--lesson-edge:${esc(edgeColor)}"` : ''}>
+                <div class="school-mobile-row ${hasContent ? 'has-lesson' : 'is-free'}${rowStateCls}" ${hasContent ? `style="--lesson-edge:${esc(edgeColor)}"` : ''}>
                   ${editable ? `
                     <button type="button" class="school-mobile-row__time" data-edit-row="${esc(row.key)}" title="${esc(tr('tt.mobile_time_title'))}">
                       <span class="school-mobile-row__num">${row.lessonNumber}.</span>
@@ -3840,20 +4732,12 @@ export async function render(container, context) {
                   `}
 
                   ${editable ? `
-                    <button type="button" class="school-mobile-row__main" data-edit-cell="${esc(row.key)}" data-day-pos="${activeDay}">
-                      ${hasContent ? `
-                        <span class="school-mobile-row__subject" data-fit-subject="${esc(cell.subject)}"><span class="school-line">${esc(cell.subject)}</span></span>
-                        ${metaStr ? `<span class="school-mobile-row__meta">${esc(metaStr)}</span>` : ''}
-                      ` : `<span class="school-mobile-row__empty">${esc(tr('tt.free_period_tap'))}</span>`}
-                    </button>
+                    <button type="button" class="school-mobile-row__main" data-edit-cell="${esc(row.key)}" data-day-pos="${activeDay}">${mainInner}</button>
+                  ` : (canWrite ? `
+                    <button type="button" class="school-mobile-row__main" data-once-cell="${esc(row.key)}" data-day-pos="${activeDay}" data-date-iso="${esc(activeDateIso)}" ${!hasContent ? `title="${esc(tr('exc.tap_hint_empty'))}"` : ''}>${mainInner}</button>
                   ` : `
-                    <div class="school-mobile-row__main is-static">
-                      ${hasContent ? `
-                        <span class="school-mobile-row__subject" data-fit-subject="${esc(cell.subject)}"><span class="school-line">${esc(cell.subject)}</span></span>
-                        ${metaStr ? `<span class="school-mobile-row__meta">${esc(metaStr)}</span>` : ''}
-                      ` : `<span class="school-mobile-row__empty">${esc(tr('tt.free_period'))}</span>`}
-                    </div>
-                  `}
+                    <div class="school-mobile-row__main is-static">${mainInner}</div>
+                  `)}
                 </div>
               `;
             }).join('')}
@@ -3971,6 +4855,7 @@ export async function render(container, context) {
     return `
       ${headerBars}
       ${renderTodayStrip(editable)}
+      ${renderWeekNavAndBanners(editable)}
       ${renderDesktopGrid(editable)}
       ${renderMobileDayList(editable)}
     `;
@@ -3983,8 +4868,9 @@ export async function render(container, context) {
     const isDocsTab = state.activeTab === 'documents';
     const isGradesTab = state.activeTab === 'grades';
     const isTimetableTab = !isDocsTab && !isGradesTab;
-    const canToggleEdit = Boolean(isTimetableTab && state.base && state.model && canWriteSelected());
+    const canWriteTt = Boolean(isTimetableTab && state.base && state.model && canWriteSelected());
     const editable = isTimetableTab && isEditActive();
+    const showOverflowMenu = Boolean(isTimetableTab && state.base && (canWriteTt || state.base.isAdmin));
     const canWriteGrades = Boolean(isGradesTab && state.base && state.visibleMembers.length > 0 && canWriteSelected());
     const canWriteDocs = Boolean(isDocsTab && state.base && state.visibleMembers.length > 0 && canWriteDocuments(state.base));
 
@@ -3993,20 +4879,6 @@ export async function render(container, context) {
       <div class="page-toolbar school-toolbar">
         <h1 class="page-toolbar__title">${esc(tr('menu'))}</h1>
         <div class="page-toolbar__actions school-toolbar__actions ${editable ? 'is-editing' : ''}">
-          ${canToggleEdit ? `
-            <label class="school-edit-toggle ${editable ? 'is-active' : ''}" title="${esc(editable ? tr('toolbar.edit_lock') : tr('toolbar.edit_unlock'))}">
-              <span class="school-edit-toggle__icon">${iconSvg(editable ? 'unlock' : 'lock', 14)}</span>
-              <span class="school-edit-toggle__label">${esc(tr('toolbar.edit'))}</span>
-              <input
-                type="checkbox"
-                role="switch"
-                class="school-toggle school-toggle--sm"
-                data-toggle-edit-mode
-                aria-label="${esc(tr('toolbar.edit_aria'))}"
-                ${editable ? 'checked' : ''}
-              >
-            </label>
-          ` : ''}
           ${editable ? `
             <button type="button" class="btn btn--secondary btn--sm" data-action="add-break">
               ${iconSvg('coffee', 16)}
@@ -4016,9 +4888,47 @@ export async function render(container, context) {
               ${iconSvg('plus', 16)}
               <span class="school-btn-label">${esc(tr('toolbar.lesson'))}</span>
             </button>
-            <button type="button" class="btn btn--secondary btn--icon" data-action="manage-plan" aria-label="${esc(tr('toolbar.manage_plan'))}" title="${esc(tr('toolbar.manage_plan'))}">
-              ${iconSvg('more', 18)}
+            <button type="button" class="btn btn--secondary btn--sm" data-action="toggle-edit-mode" title="${esc(tr('toolbar.edit_lock'))}">
+              ${iconSvg('check', 16)}
+              <span class="school-btn-label">${esc(tr('toolbar.done'))}</span>
             </button>
+          ` : ''}
+          ${showOverflowMenu ? `
+            <div class="school-menu-anchor">
+              <button
+                type="button"
+                class="btn btn--secondary btn--icon"
+                data-toggle-toolbar-menu
+                aria-haspopup="menu"
+                aria-expanded="${state.toolbarMenuOpen ? 'true' : 'false'}"
+                aria-label="${esc(tr('actions.more_aria'))}"
+                title="${esc(tr('actions.more_aria'))}"
+              >${iconSvg('more', 18)}</button>
+              ${state.toolbarMenuOpen ? `
+                <div class="school-popover-menu" role="menu">
+                  ${canWriteTt ? `
+                    <button type="button" class="school-popover-menu__item" role="menuitem" data-action="toggle-edit-mode">
+                      ${iconSvg(editable ? 'lock' : 'edit', 15)}
+                      <span>${esc(editable ? tr('actions.edit_done') : tr('actions.edit_start'))}</span>
+                    </button>
+                    <button type="button" class="school-popover-menu__item" role="menuitem" data-action="manage-plan">
+                      ${iconSvg('calendar', 15)}
+                      <span>${esc(tr('actions.manage_plan'))}</span>
+                    </button>
+                    <button type="button" class="school-popover-menu__item" role="menuitem" data-action="new-term-plan">
+                      ${iconSvg('copy', 15)}
+                      <span>${esc(tr('actions.new_term'))}</span>
+                    </button>
+                  ` : ''}
+                  ${state.base?.isAdmin ? `
+                    <a class="school-popover-menu__item" role="menuitem" href="/settings/modules/ext/school">
+                      ${iconSvg('settings', 15)}
+                      <span>${esc(tr('actions.settings'))}</span>
+                    </a>
+                  ` : ''}
+                </div>
+              ` : ''}
+            </div>
           ` : ''}
           ${canWriteGrades ? `
             <button type="button" class="btn btn--secondary btn--sm" data-action="add-grade-subject" title="${esc(tr('toolbar.add_subject_title'))}">
@@ -4063,13 +4973,61 @@ export async function render(container, context) {
     scheduleLabelFit();
   }
 
+  async function navigateWeek(nextMondayIso) {
+    state.displayedWeekMonday = nextMondayIso;
+    state.toolbarMenuOpen = false;
+    state.patternPinnedByUser = false;
+    if (state.model?.pattern?.is_active) {
+      state.selectedPatternId = null;
+    }
+    rebuildSelectedModel();
+    renderView();
+    await refreshHolidaysForDisplayedWeek({ silent: false });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.toolbarMenuOpen) {
+      state.toolbarMenuOpen = false;
+      renderView();
+      return;
+    }
+    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.target?.closest?.('[data-week-stepper]')) {
+      e.preventDefault();
+      navigateWeek(addDaysIso(state.displayedWeekMonday, e.key === 'ArrowLeft' ? -7 : 7));
+    }
+  }, { signal });
+
+  document.addEventListener('click', (e) => {
+    if (!state.toolbarMenuOpen) return;
+    if (e.target.closest('.school-menu-anchor')) return;
+    state.toolbarMenuOpen = false;
+    renderView();
+  }, { signal });
+
   container.addEventListener('change', (e) => {
     const planSel = e.target.closest('[data-select-pattern]');
     if (planSel) {
-      state.selectedPatternId = Number(planSel.value);
+      const nextPid = Number(planSel.value);
+      const picked = getMemberPatterns(state.base, state.selectedMemberId).find((p) => Number(p.id) === nextPid);
+      state.selectedPatternId = nextPid;
+      state.patternPinnedByUser = true;
       state.editMode = false;
+      state.toolbarMenuOpen = false;
+      let weekShifted = false;
+      if (picked) {
+        if (picked.valid_until && state.displayedWeekMonday > picked.valid_until) {
+          state.displayedWeekMonday = getMondayOfWeek(picked.valid_until);
+          weekShifted = true;
+        } else if (picked.valid_from && addDaysIso(state.displayedWeekMonday, 4) < picked.valid_from) {
+          state.displayedWeekMonday = getMondayOfWeek(picked.valid_from);
+          weekShifted = true;
+        }
+      }
       rebuildSelectedModel();
       renderView();
+      if (weekShifted) {
+        refreshHolidaysForDisplayedWeek({ silent: false });
+      }
       return;
     }
 
@@ -4077,18 +5035,7 @@ export async function render(container, context) {
     if (yearSel) {
       state.gradeSchoolYear = yearSel.value;
       renderView();
-      return;
     }
-
-    const editToggle = e.target.closest('[data-toggle-edit-mode]');
-    if (!editToggle) return;
-    if (!canWriteSelected() || !state.model) {
-      state.editMode = false;
-      renderView();
-      return;
-    }
-    state.editMode = Boolean(editToggle.checked);
-    renderView();
   }, { signal });
 
   container.addEventListener('input', (e) => {
@@ -4107,14 +5054,53 @@ export async function render(container, context) {
   }, { signal });
 
   container.addEventListener('click', (e) => {
+    const menuToggle = e.target.closest('[data-toggle-toolbar-menu]');
+    if (menuToggle) {
+      e.stopPropagation();
+      state.toolbarMenuOpen = !state.toolbarMenuOpen;
+      renderView();
+      return;
+    }
+
+    if (e.target.closest('[data-week-prev]')) {
+      navigateWeek(addDaysIso(state.displayedWeekMonday, -7));
+      return;
+    }
+    if (e.target.closest('[data-week-next]')) {
+      navigateWeek(addDaysIso(state.displayedWeekMonday, 7));
+      return;
+    }
+    if (e.target.closest('[data-week-today]')) {
+      state.selectedMobileDay = Math.min(4, getTodayWeekdayPos());
+      navigateWeek(getMondayOfWeek(toIsoDate()));
+      return;
+    }
+    if (e.target.closest('[data-week-jump-ab]')) {
+      navigateWeek(addDaysIso(state.displayedWeekMonday, 7));
+      return;
+    }
+
+    const scopeBtn = e.target.closest('[data-edit-scope]');
+    if (scopeBtn) {
+      const nextScope = scopeBtn.dataset.editScope === 'future' ? 'future' : 'all';
+      if (nextScope !== state.editScope) {
+        state.editScope = nextScope;
+        renderView();
+      }
+      return;
+    }
+
     const memberBtn = e.target.closest('[data-select-member]');
     if (memberBtn) {
       const nextId = Number(memberBtn.dataset.selectMember);
       if (nextId !== Number(state.selectedMemberId)) {
         state.selectedMemberId = nextId;
         state.selectedPatternId = null;
+        state.patternPinnedByUser = false;
         state.activeTab = 'timetable';
         state.editMode = false;
+        state.editScope = 'all';
+        state.toolbarMenuOpen = false;
         state.gradesHiddenExpanded = false;
         state.docScope = 'child';
         state.docQuery = '';
@@ -4130,6 +5116,7 @@ export async function render(container, context) {
       const nextTab = ['timetable', 'grades', 'documents'].includes(rawTab) ? rawTab : 'timetable';
       if (nextTab !== state.activeTab) {
         state.activeTab = nextTab;
+        state.toolbarMenuOpen = false;
         if (nextTab !== 'timetable') {
           state.editMode = false;
         }
@@ -4266,8 +5253,13 @@ export async function render(container, context) {
     const actionEl = e.target.closest('[data-action]');
     if (actionEl) {
       const action = actionEl.dataset.action;
+      state.toolbarMenuOpen = false;
       if (action === 'reload') {
         reload(true);
+      } else if (action === 'toggle-edit-mode' && canWriteSelected() && state.model) {
+        state.editMode = !state.editMode;
+        if (state.editMode) state.editScope = 'all';
+        renderView();
       } else if (action === 'add-grade') {
         openGradeDialog({});
       } else if (action === 'open-zeugnis') {
@@ -4284,16 +5276,27 @@ export async function render(container, context) {
         openLinkExistingDocDialog();
       } else if (action === 'create-plan' && canWriteSelected()) {
         openCreatePlanDialog({ isNewTerm: false });
-      } else if (action === 'new-term-plan' && isEditActive()) {
+      } else if (action === 'new-term-plan' && canWriteSelected()) {
         openCreatePlanDialog({ isNewTerm: true });
       } else if (action === 'add-lesson' && isEditActive()) {
         openRowDialog('lesson', null);
       } else if (action === 'add-break' && isEditActive()) {
         openRowDialog('break', null);
-      } else if (action === 'manage-plan' && isEditActive()) {
+      } else if (action === 'manage-plan' && canWriteSelected() && state.model) {
         openPlanManageDialog();
       } else if (action === 'toggle-share' && isEditActive()) {
         toggleShareQuick();
+      }
+      return;
+    }
+
+    const onceCellBtn = e.target.closest('[data-once-cell]');
+    if (onceCellBtn && !isEditActive() && canWriteSelected() && state.model) {
+      const row = state.model.rows.find((r) => r.key === onceCellBtn.dataset.onceCell);
+      const dayPos = Number(onceCellBtn.dataset.dayPos);
+      const dateIso = onceCellBtn.dataset.dateIso;
+      if (row && Number.isInteger(dayPos) && dayPos >= 0 && dayPos <= 4 && dateIso) {
+        openOneTimeChangeDialog(row, dayPos, dateIso);
       }
       return;
     }

@@ -254,14 +254,126 @@
 }
 
 .school-w__mini-cell {
-  display: block;
+  display: flex;
+  align-items: flex-start;
+  gap: 3px;
   width: 100%;
   overflow: hidden;
   padding: 2px 4px;
+  border: 1px solid transparent;
   border-left: 3px solid var(--lesson-edge, var(--module-schedule, #00668F));
   border-radius: 3px;
-  background: color-mix(in srgb, var(--lesson-edge, var(--module-schedule, #00668F)) var(--tint-surface, 16%), var(--color-surface));
+  background-color: color-mix(in srgb, var(--lesson-edge, var(--module-schedule, #00668F)) var(--tint-surface, 16%), var(--color-surface));
   font-weight: var(--font-weight-medium, 500);
   color: var(--color-text-primary);
   line-height: 1.15;
+}
+
+.school-w__mini-subject {
+  display: block;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.school-w__name-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.school-w__name-row .school-w__name {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.school-w__once-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: color-mix(in srgb, var(--lesson-edge, #00668F) var(--tint-ink, 70%), var(--color-text-primary));
+  opacity: 0.9;
+}
+
+.school-w__mini-cell.is-once-changed {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    color-mix(in srgb, var(--lesson-edge, #00668F) 12%, transparent) 5px,
+    color-mix(in srgb, var(--lesson-edge, #00668F) 12%, transparent) 8px
+  );
+}
+
+.school-w__lesson-row.is-once-changed {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    color-mix(in srgb, var(--lesson-edge, #00668F) 11%, transparent) 6px,
+    color-mix(in srgb, var(--lesson-edge, #00668F) 11%, transparent) 10px
+  );
+}
+
+.school-w__hol-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1h, 6px);
+  margin: 0 var(--space-3, 12px) var(--space-2, 8px);
+  padding: 6px var(--space-2h, 10px);
+  border-radius: var(--radius-sm, 10px);
+  background: color-mix(in srgb, var(--color-warning) var(--tint-state, 12%), var(--color-surface));
+  color: var(--color-warning-ink, var(--color-warning));
+  font-size: var(--text-xs, 0.75rem);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.school-w__hol-banner--hint {
+  background: var(--color-fill-well);
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.school-w__row--holiday,
+.school-w__rows--holiday {
+  opacity: 0.6;
+}
+
+.school-w__notices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.school-w__notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--type-micro, 0.6875rem);
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-warning-ink, var(--color-warning));
+  line-height: 1.3;
+}
+
+.school-w__lesson-row.is-cancelled,
+.school-w__mini-cell.is-cancelled {
+  opacity: 0.45;
+  filter: grayscale(0.75);
+}
+
+.school-w__lesson-row.is-cancelled .school-w__name,
+.school-w__mini-cell.is-cancelled {
+  text-decoration: line-through;
+}
+
+.school-w__mini-table th.is-holiday,
+.school-w__mini-table td.is-holiday {
+  opacity: 0.48;
+  filter: grayscale(0.5);
 }
