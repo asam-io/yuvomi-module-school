@@ -6,6 +6,8 @@ A third-party module for [Yuvomi](https://github.com/yuvomi) (Manifest Version 1
 
 The module runs entirely in the browser against Yuvomi's built-in REST APIs (`schedule`, `documents`, `tasks`) — **no custom backend or extra container required**. Includes full **English** and **German** UI translations (`locales/en.json`, `locales/de.json`).
 
+![School Module Vorschau](screenshot.jpeg)
+
 ## Features
 
 - **Weekly Timetables (Mon–Fri) per Child & Term**
