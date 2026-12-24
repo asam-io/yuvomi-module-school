@@ -158,8 +158,8 @@ function pickPatternForMember(base, memberId, preferredPatternId = null, forDate
 function getSubtitle(pattern) {
   const raw = String(pattern?.name || '').trim();
   const low = raw.toLowerCase();
-  if (low === 'stundenplan' || low === 'timetable') return '';
-  const match = raw.match(/^(?:stundenplan|timetable)\s*[·–-]\s*(.+)$/i);
+  if (low === 'stundenplan' || low === 'timetable' || low === 'расписание') return '';
+  const match = raw.match(/^(?:stundenplan|timetable|расписание)\s*[·–-]\s*(.+)$/i);
   return match ? match[1].trim() : raw;
 }
 
@@ -1780,11 +1780,11 @@ export async function render(container, context) {
               return;
             }
 
-            const prefix = tr('common.pattern_prefix');
+            const prefix = 'Timetable';
             const nameParts = [prefix];
             if (patMeta?.y) nameParts.push(patMeta.y);
-            if (patMeta?.t === 1) nameParts.push(tr('grades.term_1_short'));
-            else if (patMeta?.t === 2) nameParts.push(tr('grades.term_2_short'));
+            if (patMeta?.t === 1) nameParts.push('T1');
+            else if (patMeta?.t === 2) nameParts.push('T2');
             if (sub) nameParts.push(sub);
             const nextName = nameParts.join(' · ');
             const nextActive = fd.get('isShared') === 'on';

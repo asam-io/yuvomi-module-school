@@ -17,15 +17,15 @@ export const GRADES_OVERRIDE_END = '1990-12-31';
 export const GRADES_NOTE_PREFIX = 'SCHOOL_GRADES:';
 
 export const FIELD_ALIASES = {
-  subject: ['fach', 'subject'],
-  teacher: ['lehrkraft', 'teacher'],
-  room: ['raum', 'room']
+  subject: ['fach', 'subject', 'предмет'],
+  teacher: ['lehrkraft', 'teacher', 'учитель'],
+  room: ['raum', 'room', 'кабинет']
 };
 
 export function getFieldCreateName(key) {
-  if (key === 'subject') return tr('common.field_subject');
-  if (key === 'teacher') return tr('common.field_teacher');
-  if (key === 'room') return tr('common.field_room');
+  if (key === 'subject') return 'Subject';
+  if (key === 'teacher') return 'Teacher';
+  if (key === 'room') return 'Room';
   return key;
 }
 
@@ -421,7 +421,7 @@ export function isSchoolShiftType(st) {
 export function isSchoolPattern(pattern, days = [], shiftTypeById = new Map()) {
   if (!pattern) return false;
   const name = String(pattern.name || '').trim().toLowerCase();
-  if (name.startsWith('stundenplan') || name.startsWith('timetable')) return true;
+  if (name.startsWith('stundenplan') || name.startsWith('timetable') || name.startsWith('расписание')) return true;
   for (const d of days) {
     const st = shiftTypeById.get(Number(d.shift_type_id));
     if (isSchoolShiftType(st)) return true;
@@ -952,8 +952,8 @@ export function getPatternTermMeta(base, pattern) {
   // Parse fallback from pattern.name if it contains YYYY/YY and 1./2. HJ or T1/T2
   const raw = String(pattern.name || '').trim();
   const ym = raw.match(/(\d{4}\/\d{2})/);
-  const tm = raw.match(/(?:^|[\s·-])(1|2)\.\s*(?:HJ|Halbjahr)|(?:^|[\s·-])T(1|2)(?:$|[\s·-])/i);
-  const tVal = tm ? Number(tm[1] || tm[2]) : null;
+  const tm = raw.match(/(?:^|[\s·-])(1|2)\.\s*(?:HJ|Halbjahr)|(?:^|[\s·-])(?:T(1|2)|П(1|2))(?:$|[\s·-])/i);
+const tVal = tm ? Number(tm[1] || tm[2] || tm[3]) : null;
   if (ym || tVal) {
     return { y: ym ? ym[1] : '', t: tVal, sub: '' };
   }
@@ -972,7 +972,7 @@ export function getPatternDisplayLabel(base, pattern) {
     return parts.join(' · ');
   }
   const raw = String(pattern.name || '').trim();
-  const match = raw.match(/^(?:stundenplan|timetable)\s*[·–-]\s*(.+)$/i);
+  const match = raw.match(/^(?:stundenplan|timetable|расписание)\s*[·–-]\s*(.+)$/i);
   return match ? match[1].trim() : tr('common.pattern_prefix');
 }
 
@@ -1700,7 +1700,7 @@ export async function ensureShiftTypeForLesson(base, row, lessonNumber = 1) {
   const existing = base.shiftTypes.find((st) => {
     if (!isSchoolLessonShiftType(st)) return false;
     if (normalizeTime(st.start_time) !== row.startTime || normalizeTime(st.end_time) !== row.endTime) return false;
-    if (String(st.name || '').trim() !== targetName) return false;
+    if (String(st.short_code || '').toUpperCase() !== targetShort.toUpperCase()) return false;
     return true;
   });
 
@@ -1859,12 +1859,12 @@ export async function createTimetablePattern(
   const cleanSub = String(subtitle || '').trim();
   const cleanYear = String(schoolYear || '').trim();
   const cleanTerm = Number(term) === 2 ? 2 : (Number(term) === 1 ? 1 : null);
-  const prefix = tr('common.pattern_prefix');
+  const prefix = 'Timetable';
 
   const nameParts = [prefix];
   if (cleanYear) nameParts.push(cleanYear);
-  if (cleanTerm === 1) nameParts.push(tr('grades.term_1_short'));
-  else if (cleanTerm === 2) nameParts.push(tr('grades.term_2_short'));
+  if (cleanTerm === 1) nameParts.push('T1');
+  else if (cleanTerm === 2) nameParts.push('T2');
   if (cleanSub) nameParts.push(cleanSub);
   const name = nameParts.join(' · ');
 
